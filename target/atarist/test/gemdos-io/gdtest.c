@@ -26,7 +26,11 @@
  *   pat-drive    Fsfirst("C:*.BIN") finds the .BIN files
  *   fsnext-end   the end of a search is ENMFIL (-49)
  *   ddel-file    Ddelete of a file fails and leaves the file
- *   fdel-dir     Fdelete of a folder fails; Ddelete removes it
+ *   fdel-dir     Fdelete of a folder answers EFILNF (-33), as TOS; Ddelete
+ *                removes it
+ *   fdel-missing Fdelete of a missing file, and in a missing folder, answer
+ *                EFILNF (-33)
+ *   seek-mode    Fseek with an unknown mode answers EINVFN (-32)
  *   dfree        Dfree's free bytes fit in a positive 32-bit long
  *
  * Build: ./build.sh (m68k-atari-mint-gcc + libcmini in stcmd's docker).
@@ -214,7 +218,14 @@ int main(void) {
   Dcreate("TDIR");
   r = Fdelete("TDIR");
   i = Ddelete("TDIR");
-  check("fdel-dir", r != 0 && i == 0, "Fdelete returned", r);
+  check("fdel-dir", r == -33 && i == 0, "Fdelete returned", r);
+  r = Fdelete("NOFILE.XYZ");
+  i = Fdelete("NODIR\\X.TXT");
+  check("fdel-missing", r == -33 && i == -33, "returned", r == -33 ? i : r);
+  h = Fopen("PAT.BIN", 0);
+  r = Fseek(0, (short)h, 7);
+  check("seek-mode", r == -32, "returned", r);
+  Fclose((short)h);
 
   /* Free space as TOS multiplies it: a positive 32-bit long. */
   {
