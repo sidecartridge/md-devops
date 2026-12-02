@@ -86,6 +86,38 @@ AUTO folder instead.
   its work on a stack of its own, and a call it passes on to TOS reaches
   it with every register as the program left it.
 
+### GEMDRIVE stays inside its folder, and answers as TOS does
+
+- **The GEMDRIVE folder could be left.** From the Atari, `Dsetpath("..")`
+  at the top of the drive made the root of the card current, so the next
+  programs read, wrote or deleted files anywhere on it. Over Wi-Fi, a path
+  with a backslash (`\..`) did the same for listings, uploads and deletes.
+  Both now stop at the folder.
+- **Errors reach your programs.** Changing to a missing folder, closing a
+  handle that is not open and failing to delete a file all answered -1
+  instead of the real GEMDOS code, so programs could not tell why.
+- **Searches end with ENMFIL (-49)**, as with TOS, and `NAME.*` and
+  `C:*.BIN` patterns find their files.
+- **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
+  `Ddelete("FILE.TXT")` deleted the file.
+- **Free space on a large card** showed as its size modulo 4 GB (a 32 GB
+  card had about 720 MB free): it is now capped where TOS can count it.
+
+### Copying files over Wi-Fi
+
+- **An overwrite that is cut off no longer deletes the file you had.** The
+  new copy goes to `UPLOAD~0.TMP` (or `~1`) and replaces the old one only
+  once it has arrived whole.
+- **Folders with long paths list** (48 characters and more used to drop the
+  connection), and a URL too long for the cartridge is refused instead of
+  acting on a cut-off name.
+- **The CLI tells you why**: an upload the cartridge refuses (the file
+  exists, it is busy) used to end in "cannot reach"; `get -r` of a file
+  that is already complete now just says so; listings with accented names
+  work; `debug tail` shows bytes as they come.
+- **The debug channel no longer shows stray characters** while a program
+  writes files through GEMDRIVE.
+
 ### Feed data to a running program: the rom4 area
 
 1 KB of the cartridge, at `$FA8B00`, that the workstation writes over HTTP
