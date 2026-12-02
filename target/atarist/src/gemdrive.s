@@ -81,6 +81,7 @@ CMD_FDELETE_CALL	equ ($41 + APP_GEMDRVEMUL)
 CMD_FSEEK_CALL		equ ($42 + APP_GEMDRVEMUL)
 CMD_FATTRIB_CALL	equ ($43 + APP_GEMDRVEMUL)
 CMD_DGETPATH_CALL	equ ($47 + APP_GEMDRVEMUL)
+CMD_FFORCE_CALL		equ ($46 + APP_GEMDRVEMUL)
 CMD_PEXEC_CALL		equ ($4B + APP_GEMDRVEMUL)
 CMD_PTERM_CALL		equ ($4C + APP_GEMDRVEMUL)
 CMD_FSFIRST_CALL	equ ($4E + APP_GEMDRVEMUL)
@@ -100,6 +101,7 @@ GEMDOS_Dsetdrv		equ $E
 GEMDOS_Fgetdta		equ $2F
 GEMDOS_Pexec		equ $4B
 GEMDOS_Mfree		equ $49
+GEMDOS_Sversion		equ $30
 
 ; --- Pexec mode codes ---
 PE_LOAD_GO		equ 0
@@ -112,11 +114,18 @@ PRG_STRUCT_SIZE		equ 28
 PRG_MAGIC_NUMBER	equ $601A
 
 ; --- GEMDOS error codes ---
+GEMDOS_EPLFMT		equ -66	; Invalid program load format
 GEMDOS_EIO_READ		equ -93
 GEMDOS_EIO_WRITE	equ -92
 
 ; --- DTA layout ---
 DTA_SIZE		equ 44
+; Written by the RP into every DTA GEMDRIVE fills, at an offset TOS uses for the
+; search pattern: it says the search is ours. The drive number TOS keeps at
+; offset 12 cannot say it, a TOS search on a drive with our number at position 0
+; leaves the same value there.
+DTA_MAGIC		equ $AA555344
+DTA_MAGIC_OFFSET	equ 2
 BUFFER_READ_SIZE	equ 4096
 
 ; --- Shared region addresses (must match rp/src/include/gemdrive.h).
@@ -167,6 +176,9 @@ GEMDRIVE_PEXEC_ENVSTR		equ (APP_FREE_ADDR + $1504)
 ; basepage's memcpy never overlaps the header — see RP-side comment.
 GEMDRIVE_EXEC_HEADER		equ (APP_FREE_ADDR + $150C)
 GEMDRIVE_EXEC_PD		equ (APP_FREE_ADDR + $1534)
+GEMDRIVE_FFORCE_STATUS		equ (APP_FREE_ADDR + $1634)	; after the 256-byte basepage
+GEMDRIVE_FORCED			equ (APP_FREE_ADDR + $1638)	; per standard handle: GEMDRIVE handle.l (0 = none), forcing basepage.l
+GEMDRIVE_STD_HANDLES		equ 6				; standard handles 0-5
 
 ; ====================================================================
 ; MACROS
@@ -222,6 +234,7 @@ reentry_gem_unlock	macro
 
 ; If the current GEMDOS drive is not the emulated one, branch to
 ; .exec_old_handler. Calls Dgetdrv internally with reentry locked.
+; Clobbers d0 and a0-a3: it sends commands, and send_sync saves d1-d7 only.
 detect_emulated_drive	macro
 		reentry_gem_lock
 		move.w	#GEMDOS_Dgetdrv, -(sp)
@@ -274,6 +287,14 @@ gd_blob:
 ; ====================================================================
 install_entry:
 	movem.l	d0-d7/a0-a6, -(sp)
+
+	; GEMDOS's version, for .Pexec: below $1500 (TOS 1.00 and 1.02) there
+	; is no PE_GO_AND_FREE. Asked once here, where it costs nothing.
+	move.w	#GEMDOS_Sversion, -(sp)
+	trap	#1
+	addq.l	#2, sp
+	lea	gemdos_version(pc), a0
+	move.w	d0, (a0)
 
 	; XBIOS Setexc(VEC_GEMDOS, &gemdrive_trap). PC-relative lea gives
 	; the runtime address; that's the value we want in the vector.
@@ -363,6 +384,18 @@ hello_msg:
 	cnop	0,4
 write_seq:
 	dc.l	0
+
+; gemdos_version — Sversion, read by install_entry.
+gemdos_version:
+	dc.w	0
+
+; pexec_restore — where a PE_GO on TOS 1.00 and 1.02 returns to once
+; .pexec_mshrink_exit has released the child's memory: the PC of the
+; caller's Pexec frame. A cell in the blob rather than in the cartridge
+; window, which only the RP writes.
+	cnop	0,4
+pexec_restore:
+	dc.l	0
 	even
 
 ; ====================================================================
@@ -401,13 +434,10 @@ gemdrive_trap:
 	bne.s	.gd_pass
 	btst	#5, (sp)			; S-bit of saved SR
 	bne.s	.gd_super
-	move.l	usp, a0				; user: the call is on its stack
-	subq.l	#6, a0				; so that 6(a0) is the opcode
-	tst.w	_longframe.w
-	beq.s	.gd_user_call
-	addq.w	#2, a0				; long-frame trap pushes +2 bytes
-.gd_user_call:
-	move.w	6(a0), d0
+	; User mode: the call is on the user stack as the caller left it. A 68010
+	; or later puts its longer frame on the supervisor stack only.
+	move.l	usp, a0
+	move.w	(a0), d0			; the opcode
 	bra.s	.gd_lookup
 .gd_super:
 	move.w	6(sp), d0			; the opcode, after SR and PC
@@ -498,7 +528,7 @@ gemdrive_trap:
 	dc.w	.Fattrib-.gemdos_dispatch_table	; 0x43 Fattrib
 	dc.w	0				; 0x44
 	dc.w	0				; 0x45
-	dc.w	0				; 0x46
+	dc.w	.Fforce-.gemdos_dispatch_table	; 0x46 Fforce
 	dc.w	.Dgetpath-.gemdos_dispatch_table	; 0x47 Dgetpath
 	dc.w	0				; 0x48
 	dc.w	0				; 0x49
@@ -547,8 +577,9 @@ gemdrive_trap:
 	addq.l	#4, a0				; its exception frame
 	btst	#5, (a0)
 	bne.s	.gd_args
-	move.l	usp, a0
-	subq.l	#6, a0
+	move.l	usp, a0				; user mode: the call on its own stack,
+	subq.l	#6, a0				; where the handlers expect it; no frame
+	bra.s	.gd_go				; word there, whatever the CPU
 .gd_args:
 	tst.w	_longframe.w
 	beq.s	.gd_go
@@ -755,6 +786,7 @@ gemdrive_trap:
 	move.w	8(a0), d3			; handle
 	move.l	10(a0), d4			; bytes to write
 	move.l	14(a0), a4			; src buffer
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -794,8 +826,13 @@ gemdrive_trap:
 
 .fwrite_chunk_ok:
 	move.l	GEMDRIVE_WRITE_BYTES, d2	; bytes RP actually wrote
-	tst.l	d2				; nothing written: the RP failed
-	ble.s	.fwrite_failed			; (0 would loop here for ever)
+	; The RP answers with the bytes it wrote, fewer than asked (0 included)
+	; when the card is full, or a negative GEMDOS code when the write failed.
+	; Only a positive count is progress: subtracting a negative code would
+	; grow the remaining count, and a zero would repeat the chunk, and both
+	; kept the ST in this loop for ever.
+	tst.l	d2
+	ble.s	.fwrite_no_progress
 	add.l	d2, a4
 	add.l	d2, d6
 	sub.l	d2, d4
@@ -804,6 +841,15 @@ gemdrive_trap:
 
 .fwrite_done:
 	move.l	d6, d0
+	return_rte
+
+.fwrite_no_progress:
+	; As TOS does: once something was written, report the short count and
+	; let the caller see that it is short; with nothing written, return the
+	; RP's error code (or 0 for a full card).
+	tst.l	d6
+	bne.s	.fwrite_done
+	move.l	d2, d0
 	return_rte
 
 ; ====================================================================
@@ -847,6 +893,15 @@ gemdrive_trap:
 .Fclose:
 	move.w	8(a0), d3
 	and.l	#$FFFF, d3
+	move.w	d3, d6				; .resolve_forced_handle uses d0-d2
+	bsr	.resolve_forced_handle
+	cmp.w	d3, d6
+	beq.s	.Fclose_not_forced
+	move.w	d6, d3				; closing a forced standard handle only drops the alias;
+	clr.l	d4				; TOS then closes its own entry
+	send_sync CMD_FFORCE_CALL, 12
+	bra	.exec_old_handler
+.Fclose_not_forced:
 
 	detect_emulated_file_handler
 
@@ -862,6 +917,7 @@ gemdrive_trap:
 	move.l	8(a0), d4			; offset
 	move.w	12(a0), d3			; handle
 	move.w	14(a0), d5			; mode
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -883,6 +939,7 @@ gemdrive_trap:
 	move.w	8(a0), d3			; handle
 	move.l	10(a0), d4			; bytes requested
 	move.l	14(a0), a4			; caller dest buffer
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -904,7 +961,7 @@ gemdrive_trap:
 	tst.w	d0
 	beq.s	.Fread_core_cmd_ok
 	moveq.l	#GEMDOS_EIO_READ, d0
-	rts
+	bra.s	.Fread_core_done
 
 .Fread_core_cmd_ok:
 	move.l	GEMDRIVE_READ_BYTES, d0
@@ -930,6 +987,7 @@ gemdrive_trap:
 .Fread_core_eof:
 	move.l	d6, d0
 .Fread_core_done:
+	bsr	clear_icache_after_copy		; what was read may be code: a program's load too
 	rts
 
 ; ====================================================================
@@ -944,6 +1002,32 @@ gemdrive_trap:
 	bne.s	.fill_zero_loop
 .fill_zero_exit:
 	rts
+
+; ====================================================================
+; .Fforce — Fforce(std, handle). TOS refuses handles it did not
+; allocate, so GEMDRIVE keeps the alias of a standard handle onto one
+; of its files (the RP stores it, see .resolve_forced_handle). Forcing
+; a standard handle back to a TOS handle drops the alias and lets TOS
+; do the rest.
+; Args: 8(a0) = standard handle.w, 10(a0) = handle to force onto it.w
+; ====================================================================
+.Fforce:
+	move.w	8(a0), d3			; standard handle
+	cmp.w	#GEMDRIVE_STD_HANDLES, d3
+	bhs	.exec_old_handler
+	and.l	#$FFFF, d3
+	bsr	.run_basepage			; d4 = the forcing process
+	move.l	d4, d5
+	moveq	#0, d4
+	move.w	10(a0), d4			; handle to force onto it
+	cmp.w	(SHARED_VARIABLES+2+(SHARED_VAR_FIRST_FILE_DESCRIPTOR*4)), d4
+	blt.s	.Fforce_tos
+	send_sync CMD_FFORCE_CALL, 12
+	return_interrupt_l GEMDRIVE_FFORCE_STATUS
+.Fforce_tos:
+	moveq	#0, d4				; drop our alias, if any
+	send_sync CMD_FFORCE_CALL, 12
+	bra	.exec_old_handler
 
 ; ====================================================================
 ; .Pterm — Pterm0, Ptermres and Pterm. TOS closes every file a process
@@ -980,6 +1064,41 @@ gemdrive_trap:
 	rts
 
 ; ====================================================================
+; .resolve_forced_handle — if d3.w is a standard handle that the running
+; process, or one of its ancestors, forced onto a GEMDRIVE file with
+; Fforce, replace it with that file's handle. Uses d0-d2/a5.
+; ====================================================================
+.resolve_forced_handle:
+	cmp.w	#GEMDRIVE_STD_HANDLES, d3
+	bhs.s	.rf_done
+	moveq	#0, d0
+	move.w	d3, d0
+	lsl.w	#3, d0
+	lea	GEMDRIVE_FORCED, a5
+	move.l	0(a5,d0.w), d1			; the GEMDRIVE handle, 0 = not forced
+	beq.s	.rf_done
+	move.l	4(a5,d0.w), d2			; the process that forced it
+	move.l	d4, -(sp)
+	bsr	.run_basepage
+	moveq	#11, d0				; the running process or up to 11 ancestors
+.rf_parent:
+	cmp.l	d4, d2
+	beq.s	.rf_match
+	tst.l	d4
+	beq.s	.rf_no_match
+	move.l	d4, a5
+	move.l	$24(a5), d4			; p_parent
+	dbf	d0, .rf_parent
+.rf_no_match:
+	move.l	(sp)+, d4
+.rf_done:
+	rts
+.rf_match:
+	move.l	(sp)+, d4
+	move.w	d1, d3
+	rts
+
+; ====================================================================
 ; .Fsetdta — record the caller's DTA address with the RP so Fsfirst /
 ; Fsnext can look it up by address. The original handler still runs so
 ; TOS keeps its own _dta variable too (.exec_old_handler).
@@ -995,10 +1114,8 @@ gemdrive_trap:
 
 ; ====================================================================
 ; .Pexec — load and execute a PRG file. Direct port of
-; md-drives-emulator/target/atarist/src/gemdrive.s with the TOS 1.00
-; PE_GO trampoline removed (we always assume PE_GO_AND_FREE works,
-; i.e. TOS 1.04+ — the user can ramp this back if old TOS support
-; matters).
+; md-drives-emulator/target/atarist/src/gemdrive.s, the TOS 1.00 and
+; 1.02 PE_GO trampoline included (.pexec_mshrink_exit).
 ;
 ; Args (on the args frame at a0):
 ;   8(a0)   mode.w   (0=LOAD_GO, 3=LOAD only, 4=GO, 5=BASEPAGE, 6=GOFREE)
@@ -1007,10 +1124,24 @@ gemdrive_trap:
 ;   18(a0)  envstr ptr
 ; ====================================================================
 .Pexec:
-	move.l	a0, d3
-	move.l	a0, a4
+	; Route by the program being started, not by the current drive: a program on
+	; another drive started while ours is current is TOS's, and one of ours
+	; started from another drive is ours. Only the modes that take a file name
+	; are ours; the rest (go, create basepage) belong to TOS.
+	move.w	8(a0), d0			; Pexec mode
+	cmp.w	#PE_LOAD_GO, d0
+	beq.s	.pexec_by_name
+	cmp.w	#PE_LOAD, d0
+	bne	.exec_old_handler
+.pexec_by_name:
+	move.l	a0, d3				; Address of the buffer with the parameters. Taken now:
+						; the detect below may send commands, and send_sync
+						; leaves a0-a3 pointing into the ROM3 command window
+	move.l	10(a0), a4			; the program's file name
 
 	detect_emulated_drive_letter
+
+	move.l	d3, a4				; Address of the buffer with the parameters
 
 	send_write_sync CMD_PEXEC_CALL, 32
 
@@ -1075,6 +1206,17 @@ gemdrive_trap:
 	move.l	d7, 24(a4)
 	move.l	d5, 28(a4)
 
+	; Pexec mode 5 hands back a basepage built without ever reading the program, so
+	; the flags in its header are ours to copy - where TOS's own loader copies them:
+	; from GEMDOS $1700 (TOS 1.62) on. TOS 1.00 to 1.06 leave p_flags 0, measured
+	; with a program on a floppy, which TOS loads itself, under Hatari and on
+	; hardware; the Compendium has 1.04 copying them, and it does not.
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1700, d0
+	bcs.s	.pexec_flags_done		; older: p_flags stays as TOS left it
+	move.l	22(a5), 40(a4)			; PRGFLAGS of the program -> p_flags
+.pexec_flags_done:
+
 	; Ship the basepage to the RP for relocation reference.
 	send_write_sync CMD_SAVE_BASEPAGE, 256
 
@@ -1133,10 +1275,27 @@ gemdrive_trap:
 	bra.s	.pexec_fixup_apply
 
 .pexec_zero_bss_no_reloc:
+; Clearing the memory the program is about to be given
+;
+; Bit 0 of the program's flags is fastload: set, and only the declared BSS is
+; cleared; clear, and everything up to the top of the TPA is, which is the heap
+; the program then finds zeroed. TOS 1.00 and 1.02 ignore the flags and always
+; clear the whole heap, so below GEMDOS $1500 so do we: the point is to hand a
+; program the memory its TOS would have handed it.
 .pexec_zero_bss:
 	move.l	GEMDRIVE_EXEC_PD, a4
 	move.l	24(a4), a5
 	move.l	28(a4), d5
+
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1500, d0			; TOS 1.04 is where the flags start counting
+	bcs.s	.pexec_zero_whole_heap		; older: the whole heap, as that TOS does
+	btst	#0, (GEMDRIVE_EXEC_HEADER+25)	; fastload, the low bit of PRGFLAGS
+	bne.s	.pexec_zero_do			; asked for: the BSS and no more
+.pexec_zero_whole_heap:
+	move.l	4(a4), d5			; p_hitpa, the top of the TPA
+	sub.l	a5, d5				; everything from the BSS up to it
+.pexec_zero_do:
 	bsr	.fill_zero
 
 	; PE_LOAD: just return the basepage.
@@ -1145,12 +1304,52 @@ gemdrive_trap:
 
 	; PE_LOAD_GO: rewrite the caller's args frame to PE_GO_AND_FREE
 	; semantics and fall back to old_handler so TOS does the actual jump.
+	; Before continuing, we need to figure out if PE_GO_AND_FREE is
+	; implemented or not; if so, do not trap the exit of the PE_GO call.
 	move.l	GEMDRIVE_PEXEC_STACK_ADDR, a0
 	move.w	#PE_GO_AND_FREE, 8(a0)
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1500, d0			; TOS 1.04 or later: PE_GO_AND_FREE exists
+	bhs.s	.pexec_go_and_free_exists
+
+	; Hack for TOS 1.00 and 1.02: trap the exit of the classic PE_GO by
+	; making the Pexec trap's RTE return to .pexec_mshrink_exit, which
+	; goes on to where the caller would have.
+	move.l	GD_CALLER_SP(sp), a1		; the caller's stack, at its a6
+	lea	pexec_restore(pc), a2
+	move.l	6(a1), (a2)			; the PC of its frame, after a6 and SR
+	lea	.pexec_mshrink_exit(pc), a2
+	move.l	a2, 6(a1)
+	move.w	#PE_GO, 8(a0)			; overwrite the mode with PE_GO
+
+.pexec_go_and_free_exists:
+	; The GO_AND_FREE also releases the memory of the new process; the
+	; GO does not, and it must be released by hand.
 	clr.l	10(a0)
 	move.l	GEMDRIVE_EXEC_PD, 14(a0)
 	clr.l	18(a0)
 	bra	.exec_old_handler
+
+; The code here is executed when the PE_GO is finished. PE_GO leaves the
+; child's memory to whoever called Pexec, so release it here.
+;
+; This code gets control from the RTE of the Pexec trap, so it runs in the mode
+; the caller was in: supervisor when the desktop or the AES starts a program,
+; user mode when an ordinary program does. Nothing here may touch the first
+; 2 KB of memory, which is a bus error in user mode, and nothing here talks to
+; the device: in md-drives-emulator, whose sender reads _dskbufp at $4C6, a
+; reentry lock around the Mfree bombed every user-mode program that started
+; another one on TOS 1.00 and 1.02. Nor is one needed, since Mfree is not a
+; call this driver takes.
+.pexec_mshrink_exit:
+	movem.l	d0-d7/a0-a6, -(sp)		; d0 is the child's exit code: keep it
+	move.l	GEMDRIVE_EXEC_PD, -(sp)		; the child's basepage
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1				; release the child's memory
+	addq.l	#6, sp
+	movem.l	(sp)+, d0-d7/a0-a6		; Restore registers, Pexec's answer included
+	move.l	pexec_restore(pc), -(sp)
+	rts
 
 .pexec_exit_load:
 	move.l	GEMDRIVE_EXEC_PD, d0
@@ -1159,10 +1358,17 @@ gemdrive_trap:
 
 .pexec_close_exit_fix_hdr_buf:
 	lea	32(sp), sp
+	; The header could not be read (d0 negative: pass the error on) or is not
+	; a program: short, empty, or without the $601A magic. Returning the
+	; Fclose status here told the caller the program had run.
+	tst.l	d0
+	bmi.s	.pexec_hdr_error
+	moveq	#GEMDOS_EPLFMT, d0
+.pexec_hdr_error:
+	move.l	d0, -(sp)			; Keep the error across the close
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	send_sync CMD_FCLOSE_CALL, 2
-	move.w	GEMDRIVE_FCLOSE_STATUS, d0
-	ext.l	d0
+	move.l	(sp)+, d0
 	bra	.pexec_exit
 
 ; ====================================================================
@@ -1196,7 +1402,13 @@ gemdrive_trap:
 	reentry_gem_unlock
 
 	move.l	(sp), d3			; d3 = caller DTA addr
-	move.l	a4, d5				; d5 = pattern addr
+	; d5 carried the address of the file specification, which the RP only ever
+	; traced: the string itself goes in the buffer. Say who is searching
+	; instead, so a search this process abandons ends when the process does.
+	; .run_basepage answers in d4, where the attributes are, hence the exg.
+	move.l	d4, d5
+	bsr	.run_basepage
+	exg	d4, d5				; d4 attributes again, d5 the basepage
 	send_write_sync CMD_FSFIRST_CALL, 192
 
 	bra	.populate_fsdta
@@ -1214,11 +1426,10 @@ gemdrive_trap:
 	move.l	d0, -(sp)
 	reentry_gem_unlock
 
-	; If the DTA isn't on our drive, bail. The DTA's "drive" byte was
-	; written at offset 12 of the DTA when Fsfirst was called.
+	; If the DTA isn't one of our searches, bail. The RP marks every DTA
+	; it fills.
 	move.l	(sp), a0
-	move.l	12(a0), d0
-	cmp.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
+	cmp.l	#DTA_MAGIC, DTA_MAGIC_OFFSET(a0)	; Is this one of our searches?
 	bne.s	.Fsnext_bypass
 
 	move.l	(sp), d3
@@ -1234,9 +1445,8 @@ gemdrive_trap:
 ; .populate_fsdta — shared tail for Fsfirst/Fsnext
 ;
 ; The caller pushed the DTA address; we copy DTA_SIZE bytes from the
-; shared region into it (or zero it on a miss), set GEMDOS Dsetdrv to
-; our drive (TOS expects the directory walk to leave the emulated
-; drive current), and rte with the appropriate status.
+; shared region into it (or only mark it on a miss), and rte with the
+; appropriate status. The current drive is left as it was.
 ; ====================================================================
 .populate_fsdta:
 	move.l	(sp)+, a5			; caller DTA addr
@@ -1250,35 +1460,18 @@ gemdrive_trap:
 	move.b	(a4)+, (a5)+
 	dbf	d2, .populate_fsdta_copy
 
-	; Make our drive the current GEMDOS drive on success.
-	reentry_gem_lock
-	move.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
-	move.w	d0, -(sp)
-	move.w	#GEMDOS_Dsetdrv, -(sp)
-	trap	#1
-	addq.l	#4, sp
-	reentry_gem_unlock
-
 	moveq.l	#0, d0
 	return_rte
 
 .populate_fsdta_empty:
 	move.l	d0, -(sp)
 	move.l	a5, d3
-	moveq.l	#DTA_SIZE-1, d2
-.populate_fsdta_zero:
-	clr.b	(a5)+
-	dbf	d2, .populate_fsdta_zero
+	; The search is over. Leave the caller's DTA alone and only mark it as ours,
+	; so a repeated Fsnext is answered here with "no more files": zeroing it took
+	; the DND pointer TOS 1.00 and 1.02 keep at offset 16 with it.
+	move.l	#DTA_MAGIC, DTA_MAGIC_OFFSET(a5)
 
 	send_sync CMD_DTA_RELEASE_CALL, 4
-
-	reentry_gem_lock
-	move.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
-	move.w	d0, -(sp)
-	move.w	#GEMDOS_Dsetdrv, -(sp)
-	trap	#1
-	addq.l	#4, sp
-	reentry_gem_unlock
 
 	move.l	(sp)+, d0
 	ext.l	d0

@@ -56,6 +56,11 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
+# Older TOS, checked on request (--machine st100 / st102), not by "all".
+EXTRA_MACHINES = {
+    "st100": ("st", "emu/tos/tos100uk.img"),
+    "st102": ("st", "emu/tos/tos102uk.img"),
+}
 FIRST_PORT = 8080
 # ST keyboard scancodes of the letters, for keys on the setup menu.
 SCANCODES = dict(zip("qwertyuiop", range(0x10, 0x1A)))
@@ -74,7 +79,7 @@ class Run:
         self.results = []  # (name, ok, detail)
 
     def mdfw_run(self, frames, log, options, extra=(), timeout=None):
-        hatari, tos = MACHINES[self.machine]
+        hatari, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
         cmd = MDFW + ["run", "--headless", "--no-user-config", "-V",
                       "--frames", str(frames), "--machine", hatari,
                       "--tos", str(ROOT / tos), "--sd", str(self.sd),
@@ -284,7 +289,8 @@ class Run:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--machine", choices=list(MACHINES) + ["all"], default="all")
+    ap.add_argument("--machine", choices=list(MACHINES) + list(EXTRA_MACHINES) + ["all"],
+                    default="all")
     ap.add_argument("--run", action="append", metavar="PROG",
                     help="a .TOS/.PRG to run through the Runner, PROG@N to "
                     "expect exit code N (repeatable)")

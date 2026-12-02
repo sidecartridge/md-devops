@@ -73,6 +73,9 @@ typedef struct {
   char pattern[16];       // pattern with wildcards (UPPER-CASE)
   uint8_t attribs;
   char sdDir[256];        // resolved SD path of the search directory
+  // The basepage of the process that started this search, so that a search
+  // abandoned half way is released when that process ends, as its files are.
+  uint32_t owner;
 } GemDtaSlot;
 static GemDtaSlot dtaTable[GEMDRIVE_MAX_DTAS];
 static uint32_t dtaLruCounter;
@@ -208,6 +211,8 @@ static void __not_in_flash_func(normalizeEmulatedPath)(char *path,
   snprintf(path, size, "%s", count == 0 ? "/" : result);
 }
 
+static void findGemdos83Name(const char *atariPath, char *out, size_t outSize);
+
 static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, char *out,
                                  size_t outSize) {
   const char *folder =
@@ -251,6 +256,55 @@ static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, cha
     read++;
   }
   *write = '\0';
+
+  findGemdos83Name(atariPath, out, outSize);
+}
+
+// GEMDOS reads each part of a name as 8.3 - 8 characters before the dot, 3
+// after it - and drops the rest: a program can ask for "dmalogo.imgg" and get
+// DMALOGO.IMG (PP's Gamex Lemmings does). Cut `name` that way, in place, and
+// say whether anything was dropped.
+static bool cutGemdos83(char *name) {
+  bool cut = false;
+  int room = 8;  // what is left of this part's name, then of its extension
+  char *out = name;
+  for (const char *in = name; *in; in++) {
+    if (*in == '\\' || *in == '/') {
+      room = 8;
+    } else if (*in == '.') {
+      room = 3;
+    } else if (room == 0) {
+      cut = true;
+      continue;
+    } else {
+      room--;
+    }
+    *out++ = *in;
+  }
+  *out = '\0';
+  return cut;
+}
+
+// A name only TOS's 8.3 reading finds: when the name as it came is not on
+// the card and its 8.3 form is, use that, as GEMDOS would. Only the
+// program's part is cut, never the card's folder or the current path, and
+// only when one of its parts is longer than 8.3, so a name that is on the
+// card as it came - a long name included - opens as before, with no extra
+// card access. In flash and never inlined, as unforceHandles; the second
+// getLocalFullPathname has nothing left to cut.
+static __noinline void findGemdos83Name(const char *atariPath, char *out,
+                                        size_t outSize) {
+  char cutAtari[256];
+  snprintf(cutAtari, sizeof(cutAtari), "%s", atariPath);
+  char *name =
+      (cutAtari[0] != '\0' && cutAtari[1] == ':') ? cutAtari + 2 : cutAtari;
+  if (!cutGemdos83(name)) return;
+  char cutPath[GEMDRIVE_DEFAULT_PATH_LEN + 64];
+  getLocalFullPathname(cutAtari, cutPath, sizeof(cutPath));
+  if (f_stat(out, NULL) != FR_OK && f_stat(cutPath, NULL) == FR_OK) {
+    DPRINTF("GEMDRIVE: not on the card: %s. As 8.3: %s\n", out, cutPath);
+    snprintf(out, outSize, "%s", cutPath);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,6 +365,27 @@ static int __not_in_flash_func(handleFromSlotIndex)(int idx) { return GEMDRIVE_F
 static void __not_in_flash_func(releaseFileSlot)(int idx) {
   if (idx < 0 || idx >= GEMDRIVE_MAX_OPEN_FILES) return;
   fileTable[idx].inUse = false;
+}
+
+// Forget every Fforce alias whose file handle is `fd` (0: all of them) or
+// whose forcing process is `owner` (0: any).
+//
+// In flash, and never inlined into the handlers that run from RAM: it is not
+// on any hot path, and RAM code is short of room. Past 0x2000A000 the end of
+// the initialised data pushes the 8 KB-aligned command ring, and the whole
+// of .bss behind it, up by 8 KB, and the heap below its floor.
+static __noinline void unforceHandles(uint16_t fd, uint32_t owner) {
+  for (int std = 0; std < GEMDRIVE_FORCED_COUNT; std++) {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    uint32_t forced = READ_AND_SWAP_LONGWORD(appFreeAddress(), offset);
+    uint32_t forcer = READ_AND_SWAP_LONGWORD(appFreeAddress(), offset + 4);
+    if (forced == 0) continue;
+    if ((fd == 0 || forced == fd) && (owner == 0 || forcer == owner)) {
+      writeAppFreeLong(offset, 0);
+      writeAppFreeLong(offset + 4, 0);
+      DPRINTF("GEMDRIVE Fforce: standard handle %d released\n", std);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,14 +456,23 @@ static void __not_in_flash_func(releaseDtaSlot)(uint32_t dtaAddr) {
 
 // ---------------------------------------------------------------------------
 // DTA writer — fills the GEMDRIVE_DTA_TRANSFER region from a FILINFO.
-// Layout: 0..11 reserved (we put drive number at offset 12), 21=attrib,
-// 22-23=DOS time, 24-25=DOS date, 26-29=size, 30-43=8.3 filename.
+// Layout: 0..11 reserved (the search mark at offset 2, drive number at
+// offset 12), 21=attrib, 22-23=DOS time, 24-25=DOS date, 26-29=size,
+// 30-43=8.3 filename.
 // ---------------------------------------------------------------------------
 
 static void __not_in_flash_func(normalizeShort83)(const char *src, char out[14]);
 
 static void __not_in_flash_func(writeDtaFromFilinfo)(const FILINFO *info) {
-  // Drive number at offset 12 so m68k Fsnext can verify it.
+  // The mark that says the search is ours: the m68k routes Fsnext on it.
+  // Two words, as the size below: the mark is not 4-byte aligned on this
+  // side, and a long store there is a HardFault on the Cortex-M0+.
+  WRITE_WORD(appFreeAddress(),
+             GEMDRIVE_DTA_TRANSFER_OFFSET + GEMDRIVE_DTA_MAGIC_OFFSET,
+             (uint16_t)(GEMDRIVE_DTA_MAGIC >> 16));
+  WRITE_WORD(appFreeAddress(),
+             GEMDRIVE_DTA_TRANSFER_OFFSET + GEMDRIVE_DTA_MAGIC_OFFSET + 2,
+             (uint16_t)(GEMDRIVE_DTA_MAGIC & 0xFFFF));
   WRITE_AND_SWAP_LONGWORD(appFreeAddress(),
                           GEMDRIVE_DTA_TRANSFER_OFFSET + 12,
                           (uint32_t)gemdriveVectors.drive_number);
@@ -421,6 +505,23 @@ static void __not_in_flash_func(clearDtaFound)(uint16_t errorCode) {
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
+
+// GEMDOS code for a FatFs failure, when the failure is about resources rather
+// than the file: running out of lock entries or of heap says nothing about
+// whether the file or path exists, and reporting "file not found" or "access
+// denied" for it made the desktop show an empty folder or claim the disk was
+// full. Anything else gets the caller's own code.
+static int16_t __not_in_flash_func(gemdosResourceError)(FRESULT fr,
+                                                        int16_t otherwise) {
+  switch (fr) {
+    case FR_TOO_MANY_OPEN_FILES:
+      return -35;  // ENHNDL
+    case FR_NOT_ENOUGH_CORE:
+      return -39;  // ENSMEM
+    default:
+      return otherwise;
+  }
+}
 
 static void __not_in_flash_func(publishDriveAndReentry)(uint8_t driveNumber, char driveLetter) {
   uintptr_t base = sharedBaseAddress();
@@ -458,6 +559,7 @@ static void __not_in_flash_func(handleResetGem)(void) {
       fileTable[i].inUse = false;
     }
   }
+  unforceHandles(0, 0);
   for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
     if (dtaTable[i].inUse) {
       if (dtaTable[i].hasDir) f_closedir(&dtaTable[i].dir);
@@ -601,24 +703,13 @@ static uint8_t __not_in_flash_func(attribsStToFat)(uint8_t stAttribs);
 
 static void __not_in_flash_func(handleFsetdtaCall)(uint16_t *payload) {
   uint32_t dtaAddr = TPROTO_GET_PAYLOAD_PARAM32(payload);
-  // Match md-drives-emulator's insertDTA: if a slot for this address
-  // already exists, leave its iterator state alone — Fsetdta is just
-  // "register this DTA address", and the desktop calls it before AND
-  // after Fsfirst, so wiping the existing slot would invalidate the
-  // FatFs DIR mid-iteration (Fsnext would see fr=9, FR_INVALID_OBJECT).
-  if (findDtaSlot(dtaAddr) != NULL) {
-    return;
-  }
-  for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
-    if (!dtaTable[i].inUse) {
-      memset(&dtaTable[i], 0, sizeof(dtaTable[i]));
-      dtaTable[i].inUse = true;
-      dtaTable[i].dtaAddr = dtaAddr;
-      return;
-    }
-  }
-  DPRINTF("GEMDRIVE Fsetdta: table full (addr=0x%08lX)\n",
-          (unsigned long)dtaAddr);
+  // Just note where the caller wants its results. The table holds
+  // searches, and Fsfirst is what starts one: it releases whatever is at
+  // this address and takes a fresh slot. Taking a slot here instead left one
+  // behind for every address that never began a search at all, each pushing
+  // a live search towards eviction.
+  DPRINTF("GEMDRIVE Fsetdta: 0x%08lX\n", (unsigned long)dtaAddr);
+  (void)dtaAddr;
 }
 
 static void __not_in_flash_func(handleDtaExistCall)(uint16_t *payload) {
@@ -695,10 +786,11 @@ static void __not_in_flash_func(handleDcreateCall)(uint16_t *payload) {
   getLocalFullPathname(atari, sdPath, sizeof(sdPath));
   FRESULT res = f_mkdir(sdPath);
   sdcard_noteResult(res);
-  uint16_t status = (res == FR_OK)                ? 0
-                    : (res == FR_NOT_ENOUGH_CORE) ? (uint16_t)-39   // ENSMEM
-                    : (res == FR_NO_PATH)         ? (uint16_t)-34   // EPTHNF
-                                                  : (uint16_t)-36;  // EACCDN
+  uint16_t status =
+      (res == FR_OK)
+          ? 0
+          : (uint16_t)gemdosResourceError(
+                res, (res == FR_NO_PATH) ? -34 : -36);  // EPTHNF : EACCDN
   DPRINTF("GEMDRIVE Dcreate: '%s' -> fr=%d\n", sdPath, (int)res);
   writeAppFreeWord(GEMDRIVE_DCREATE_STATUS_OFFSET, status);
 }
@@ -759,8 +851,7 @@ static void __not_in_flash_func(handleFcreateCall)(uint16_t *payload) {
   if (res != FR_OK) {
     DPRINTF("GEMDRIVE Fcreate: '%s' -> fr=%d\n", sdPath, (int)res);
     releaseFileSlot(slotIdx);
-    uint16_t err = (res == FR_TOO_MANY_OPEN_FILES) ? (uint16_t)-35   // ENHNDL
-                                                   : (uint16_t)-34;  // EPTHNF
+    uint16_t err = (uint16_t)gemdosResourceError(res, -34);  // EPTHNF
     writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, err);
     return;
   }
@@ -848,8 +939,13 @@ static void __not_in_flash_func(handleFattribCall)(uint16_t *payload) {
       writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET, (uint32_t)-36);
       return;
     }
+    // Inquire answers with what the file has. Set answers with what it was
+    // asked to set: that is what TOS's own Fattrib returns (`xchmod` ends
+    // with `return mod & 0xff`), and what Hatari's GEMDOS drive returns.
+    // The Compendium says "the file's old attributes", and contradicts
+    // itself in the same entry; the ROM and Hatari agree, so they win.
     writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET,
-                     (uint32_t)(uint8_t)fatAttr);
+                     (uint32_t)(newAttribs & 0xFF));
   } else {
     writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET,
                      (uint32_t)(uint8_t)info.fattrib);
@@ -979,7 +1075,7 @@ static void __not_in_flash_func(handleWriteBuffCall)(uint16_t *payload) {
 
   GemFileSlot *slot = fileSlotByHandle(handle);
   if (slot == NULL) {
-    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, 0);
+    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)-37);  // EIHNDL
     return;
   }
 
@@ -1028,10 +1124,12 @@ static void __not_in_flash_func(handleWriteBuffCall)(uint16_t *payload) {
   gemdrive_stallIfRequested();
 #endif
   if (res != FR_OK) {
-    // Zero tells the ST the write failed; its loop returns EIO rather than
-    // retrying a chunk this side may already have written.
+    // A negative GEMDOS code tells the ST the write failed: it stops there
+    // and reports it, or the short count when earlier chunks went through,
+    // rather than retrying a chunk this side may already have written. Zero
+    // is what a full card answers: nothing written, and no error.
     DPRINTF("GEMDRIVE Fwrite: handle=%u fr=%d\n", (unsigned)handle, (int)res);
-    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, 0);
+    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)-65);  // EINTRN
     return;
   }
   writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)bw);
@@ -1118,8 +1216,7 @@ static void __not_in_flash_func(handleFopenCall)(uint16_t *payload) {
     releaseFileSlot(slotIdx);
     // FatFs's lock table is shared with the HTTP server; a full one is out of
     // handles, not a missing file.
-    uint32_t err = (res == FR_TOO_MANY_OPEN_FILES) ? (uint32_t)-35   // ENHNDL
-                                                   : (uint32_t)-33;  // EFILNF
+    uint32_t err = (uint32_t)(int32_t)gemdosResourceError(res, -33);  // EFILNF
     writeAppFreeLong(GEMDRIVE_FOPEN_HANDLE_OFFSET, err);
     return;
   }
@@ -1142,6 +1239,7 @@ static void __not_in_flash_func(handleFcloseCall)(uint16_t *payload) {
   FRESULT res = f_close(&slot->fp);
   sdcard_noteResult(res);
   releaseFileSlot(handle - GEMDRIVE_FIRST_FD);
+  unforceHandles(handle, 0);
   writeAppFreeWord(GEMDRIVE_FCLOSE_STATUS_OFFSET,
                    (res == FR_OK) ? 0 : (uint16_t)-37);
 }
@@ -1160,6 +1258,45 @@ static void __not_in_flash_func(handlePtermCall)(uint16_t *payload) {
       releaseFileSlot(i);
     }
   }
+  unforceHandles(0, basepage);
+  // A search the process walked to its end is already gone; one it
+  // abandoned is not, and it holds an open directory. It ends with its
+  // process, as the files do.
+  for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
+    if (dtaTable[i].inUse && dtaTable[i].owner == basepage) {
+      DPRINTF("GEMDRIVE Pterm: ending search at 0x%08lX left by 0x%08lX\n",
+              (unsigned long)dtaTable[i].dtaAddr, (unsigned long)basepage);
+      releaseDtaSlot(dtaTable[i].dtaAddr);
+    }
+  }
+}
+
+// Fforce(std, handle): make a standard handle an alias of a GEMDRIVE file
+// (handle 0: drop the alias). TOS cannot, it refuses any handle it did not
+// allocate. d3 = the standard handle, d4 = the GEMDRIVE handle, d5 = the
+// basepage of the forcing process. In flash, as unforceHandles.
+static __noinline void handleFforceCall(uint16_t *payload) {
+  uint16_t std = TPROTO_GET_PAYLOAD_PARAM16(payload);
+  uint32_t handle = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload) & 0xFFFFu;
+  uint32_t forcer = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
+  uint32_t status = 0;
+  if (std >= GEMDRIVE_FORCED_COUNT) {
+    status = (uint32_t)-37;  // EIHNDL
+  } else if (handle == 0) {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    writeAppFreeLong(offset, 0);
+    writeAppFreeLong(offset + 4, 0);
+    DPRINTF("GEMDRIVE Fforce: standard handle %u released\n", std);
+  } else if (fileSlotByHandle((uint16_t)handle) == NULL) {
+    status = (uint32_t)-37;  // EIHNDL
+  } else {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    writeAppFreeLong(offset, handle);
+    writeAppFreeLong(offset + 4, forcer);
+    DPRINTF("GEMDRIVE Fforce: standard handle %u -> %lu (basepage %lx)\n",
+            std, (unsigned long)handle, (unsigned long)forcer);
+  }
+  writeAppFreeLong(GEMDRIVE_FFORCE_STATUS_OFFSET, status);
 }
 
 static void __not_in_flash_func(handleFseekCall)(uint16_t *payload) {
@@ -1398,9 +1535,12 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   // + 1 NEXT32 advances `payload` to the start of the pattern buffer.
   uint32_t dtaAddr = TPROTO_GET_PAYLOAD_PARAM32(payload);
   uint32_t attribs = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
-  uint32_t patternAddr = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
+  // d5 used to carry the ST address of the file specification, which only
+  // ever reached a trace: the string itself comes in the buffer. It says
+  // who is searching instead, so the search can be released when that
+  // process ends.
+  uint32_t searchOwner = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
-  (void)patternAddr;
 
   char atariSpec[192] = {0};
   readPayloadAtariPath(payload, atariSpec, sizeof(atariSpec));
@@ -1428,6 +1568,7 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   }
   strncpy(slot->pattern, pattern, sizeof(slot->pattern) - 1);
   slot->attribs = (uint8_t)attribs;
+  slot->owner = searchOwner;
   strncpy(slot->sdDir, sdDir, sizeof(slot->sdDir) - 1);
 
   // f_findfirst stores the pattern as a POINTER in slot->dir.pat (it
@@ -1450,10 +1591,9 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
     releaseDtaSlot(dtaAddr);
     // Match md-drives-emulator: EPTHNF (-34) when path doesn't exist,
     // EFILNF (-33) when path exists but no entries match. A full lock table
-    // is neither -- it is out of handles.
-    uint16_t err = (res == FR_TOO_MANY_OPEN_FILES) ? 0xFFDD  // ENHNDL (-35)
-                   : (res == FR_NO_PATH)           ? 0xFFDE
-                                                   : 0xFFDF;
+    // or heap is neither -- it is out of handles or memory.
+    uint16_t err = (uint16_t)gemdosResourceError(
+        res, (res == FR_NO_PATH) ? -34 : -33);  // EPTHNF : EFILNF
     clearDtaFound(err);
     return;
   }
@@ -1479,7 +1619,10 @@ static void __not_in_flash_func(handleFsnextCall)(uint16_t *payload) {
   if (res != FR_OK || info.fname[0] == '\0') {
     DPRINTF("GEMDRIVE Fsnext: '%s' -> end (fr=%d)\n", slot->sdDir, (int)res);
     releaseDtaSlot(dtaAddr);
-    clearDtaFound(0xFFCF);  // GEMDOS_ENMFIL (-49), as TOS ends a search
+    // A FatFs failure is not the end of the listing: report the resource
+    // error rather than cutting the listing short silently. The end itself
+    // is GEMDOS_ENMFIL (-49), as TOS ends a search.
+    clearDtaFound((uint16_t)gemdosResourceError(res, -49));
     return;
   }
   DPRINTF("GEMDRIVE Fsnext: '%s' -> %s\n", slot->sdDir, info.fname);
@@ -1569,6 +1712,9 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
       return;
     case GEMDRIVE_CMD_PTERM_CALL:
       handlePtermCall(payload);
+      return;
+    case GEMDRIVE_CMD_FFORCE_CALL:
+      handleFforceCall(payload);
       return;
     case GEMDRIVE_CMD_FSEEK_CALL:
       handleFseekCall(payload);
@@ -1662,6 +1808,8 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
 void __not_in_flash_func(gemdrive_init)(void) {
   for (int i = 0; i < GEMDRIVE_MAX_OPEN_FILES; i++) fileTable[i].inUse = false;
   for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) dtaTable[i].inUse = false;
+  // Outside the firmware image the window is not initialized.
+  unforceHandles(0, 0);
   chandler_addCB(gemdrive_command_cb);
   DPRINTF("GEMDRIVE callback registered.\n");
 }

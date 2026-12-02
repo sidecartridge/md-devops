@@ -44,6 +44,7 @@
 #define GEMDRIVE_CMD_FSEEK_CALL (0x42 + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FATTRIB_CALL (0x43 + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_DGETPATH_CALL (0x47 + GEMDRIVE_APP)
+#define GEMDRIVE_CMD_FFORCE_CALL (0x46 + GEMDRIVE_APP)  // Fforce of a standard handle
 #define GEMDRIVE_CMD_PEXEC_CALL (0x4B + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_PTERM_CALL (0x4C + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FSETDTA_CALL (0x1A + GEMDRIVE_APP)
@@ -89,6 +90,14 @@
 #define GEMDRIVE_DTA_F_FOUND_OFFSET 0x10A4     // 4 bytes (0 = found)
 #define GEMDRIVE_DTA_TRANSFER_OFFSET 0x10A8    // 44 bytes (DTA_SIZE)
 #define GEMDRIVE_DTA_TRANSFER_SIZE 44
+// Written into the DTA GEMDRIVE fills, at offset 2 (inside the area TOS uses
+// for the search pattern, where no file name can produce these bytes). It is
+// what tells an Fsnext apart from a TOS search: TOS keeps "directory position |
+// drive" at offset 12, which a TOS search on a drive with our number, at
+// position 0, would leave looking exactly like the drive number GEMDRIVE used
+// to write there.
+#define GEMDRIVE_DTA_MAGIC 0xAA555344u
+#define GEMDRIVE_DTA_MAGIC_OFFSET 2
 
 // Write-side state. All status words are signed GEMDOS error codes
 // (0 = ok, negative = error). FCREATE_HANDLE returns a new file handle
@@ -134,6 +143,13 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 #define GEMDRIVE_FDATETIME_DATE_OFFSET 0x1620   // 4 bytes (DOS date)
 #define GEMDRIVE_FDATETIME_TIME_OFFSET 0x1624   // 4 bytes (DOS time)
 #define GEMDRIVE_FDATETIME_STATUS_OFFSET 0x1628 // 4 bytes
+#define GEMDRIVE_FFORCE_STATUS_OFFSET 0x1634    // 4 bytes, after EXEC_PD
+// Standard handles (0-5) forced onto GEMDRIVE files with Fforce: per standard
+// handle, the GEMDRIVE handle (0 = not forced) and the basepage of the process
+// that forced it. The ST reads it to route Fread/Fwrite/Fseek on a standard
+// handle without asking the RP.
+#define GEMDRIVE_FORCED_OFFSET 0x1638           // 6 x 8 bytes
+#define GEMDRIVE_FORCED_COUNT 6
 
 // Shared variable for the PE_GO restoration trampoline (TOS 1.00/1.02
 // hack — see source's gemdrive.s for the rationale).
