@@ -1207,6 +1207,13 @@ gemdrive_trap:
 	move.l	d7, 24(a4)
 	move.l	d5, 28(a4)
 
+	; Pexec mode 5 hands back a basepage built without ever reading the program, so
+	; the flags in its header are ours to copy: from TOS 1.04 Malloc reads them here
+	; to decide which RAM a program's allocations come from, and MiNT its memory
+	; protection. The field is unused on TOS 1.00 and 1.02, where writing it is
+	; harmless (checked against the Compendium).
+	move.l	22(a5), 40(a4)			; PRGFLAGS of the program -> p_flags
+
 	; Ship the basepage to the RP for relocation reference.
 	send_write_sync CMD_SAVE_BASEPAGE, 256
 
@@ -1265,10 +1272,27 @@ gemdrive_trap:
 	bra.s	.pexec_fixup_apply
 
 .pexec_zero_bss_no_reloc:
+; Clearing the memory the program is about to be given
+;
+; Bit 0 of the program's flags is fastload: set, and only the declared BSS is
+; cleared; clear, and everything up to the top of the TPA is, which is the heap
+; the program then finds zeroed. TOS 1.00 and 1.02 ignore the flags and always
+; clear the whole heap, so below GEMDOS $1500 so do we: the point is to hand a
+; program the memory its TOS would have handed it.
 .pexec_zero_bss:
 	move.l	GEMDRIVE_EXEC_PD, a4
 	move.l	24(a4), a5
 	move.l	28(a4), d5
+
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1500, d0			; TOS 1.04 is where the flags start counting
+	bcs.s	.pexec_zero_whole_heap		; older: the whole heap, as that TOS does
+	btst	#0, (GEMDRIVE_EXEC_HEADER+25)	; fastload, the low bit of PRGFLAGS
+	bne.s	.pexec_zero_do			; asked for: the BSS and no more
+.pexec_zero_whole_heap:
+	move.l	4(a4), d5			; p_hitpa, the top of the TPA
+	sub.l	a5, d5				; everything from the BSS up to it
+.pexec_zero_do:
 	bsr	.fill_zero
 
 	; PE_LOAD: just return the basepage.
