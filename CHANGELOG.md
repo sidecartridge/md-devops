@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## v1.2.0 (unreleased)
 
 Run programs from the GEM desktop, feed data to a program while it runs,
 and load programs that GEMDRIVE used to crash on.
+
+Most of this release is Neil Rackett's work. Chati-SidecarTridge sent the
+odd-sized read fix too, and theimann and p0b-UK found and pinned down the
+GEMDRIVE read and seek bugs on their own machines.
 
 ### Run programs from the GEM desktop: the GEMDRIVE Runner
 
@@ -141,6 +145,14 @@ this one.
   `ANSWER.TXT` containing `42` and exits with 42. `ROM4CHK.TOS` prints the
   rom4 area to the debug stream.
 - The cartridge code is at 10,076 of its 10,240 bytes.
+- **The firmware runs in Hatari.** [EmuMD](https://github.com/neilrackett/emumd)
+  builds its C code for your computer and runs it in its fork of Hatari,
+  with the cartridge on the ST's port, a folder as the microSD card and the
+  HTTP API reachable from your computer. `tools/dev/emu_check.py` boots an
+  ST, an STE and a Mega STE and checks GEMDRIVE, the Runner and the API;
+  see `emu/README.md`. `GDTEST.TOS` (`target/atarist/test/gemdos-io`) checks
+  GEMDOS reads and seeks on the GEMDRIVE drive.
+- CI installs `stcmd` from atarist-toolkit-docker v1.5.0.
 
 ## v1.1.0 (2026-09-17) — robustness
 
