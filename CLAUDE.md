@@ -53,7 +53,12 @@ The top-level `./build.sh` also re-pins SDK submodules and rebuilds the full RP 
 - `upload_s3.sh <file>` is a manual one-off uploader; needs `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
 
 ### Tests
-There is no test suite. "Verification" is: build succeeds, UF2 boots on hardware, manual interaction over the serial debug console.
+The firmware has no test suite: its verification is that the build succeeds, the UF2 boots on hardware, and the hardware checks below pass. The host CLI (`cli/sidecart.py`, a stdlib-only client for the HTTP API in `docs/api.md`) has unit tests against an in-process fake server, which CI does not run:
+
+```bash
+python3 -m unittest cli/test_sidecart.py           # all (~50 s)
+python3 -m unittest cli.test_sidecart.PingTests    # one class (or .PingTests.<test_name>)
+```
 
 Host-side developer tools live in `tools/dev/` (see its README). `tools/dev/console.py watch` captures the debug console to `tools/dev/logs/console.log`; read it with `console.py since-boot`, `grep` or `wait` instead of asking for a pasted log. `tools/dev/flash.sh <release|debug>` builds out of tree, flashes, and checks over SWD that the RP booted it and carries the new build ID (`<sha7>` or `<sha7>-dirty.<diff7>`, generated on every build by `rp/src/build_id.cmake`). The tools reach the RP only through picotool, the Debug Probe (`tools/dev/swd.py`) and the console, never through firmware services such as the HTTP server, so they stay portable to other microfirmwares. `tools/dev/swd.py` also reads the menu (`screen`, `text`), the shared variables and a crash report over SWD, and drives SELECT, keys and app commands; `tools/dev/smoke.py` is the end-to-end hardware check.
 
@@ -88,7 +93,10 @@ See `programming.md` for the full table and budget rules.
 - `emul.c` / `emul.h` — the application's main loop and entry point. This is where to add new features.
 - `romemul.c` / `romemul.pio` — PIO programs and the runtime that emulates the cartridge ROM/RAM bus to the Atari (driven by `READ_*` / `WRITE_*` GPIOs defined in `include/constants.h`).
 - `gconfig.c` / `aconfig.c` — global vs per-app configuration stored in dedicated flash sectors, on top of `settings/` (a key-value store).
-- `network.c`, `httpc/`, `download.c` — Wi-Fi (CYW43, lwIP poll mode), HTTPS-capable HTTP client, firmware download support. The radio never sleeps: `PARAM_WIFI_POWER` is deliberately ignored and `CYW43_NONE_PM` is re-applied after every bring-up, because the driver puts its own default back on each STA re-enable. `network_superviseLink()` runs from the main loop and rejoins on its own after a link loss, backing off 5 s to 60 s; it also probes the default gateway by ARP every 60 s, because both `cyw43_tcpip_link_status()` and `cyw43_wifi_link_status()` can report a healthy link when the radio has left the network.
+- **ST → RP command path.** The m68k sends commands by *reading* ROM3 addresses (`ROMCMD_START_ADDR = $FB0000` in `main.s`, through the `inc/sidecart_macros.s` macros). `commemul.c` / `commemul.pio` sample those reads into a DMA ring; `chandler_loop()` (called from the main loop) parses them into `tprotocol` frames and hands each to every callback registered with `chandler_addCB` — `term_command_cb` (menu, `emul.c`), `gemdrive_command_cb` (`gemdrive.c`), `runner_command_cb` (`runner.c`). The RP answers by writing the shared region and the random token the m68k polls. `romemul` serves ROM4 reads; `commemul` only ingests ROM3.
+- `http_server.c` — the REST API (`docs/api.md`) that `cli/sidecart.py` drives: GEMDRIVE files and folders, Runner, health, debug log.
+- `debugcap.c`, `usbcdc.c` — debug bytes from ST programs: a read of `$FBFF00 + c` emits byte `c` (the same ROM3 capture, filtered by `chandler`, only once a mode is committed) into a multi-consumer ring drained to USB CDC and the HTTP debug endpoint (`debugcap.h` has the ABI).
+- `network.c` — Wi-Fi (CYW43, lwIP poll mode). The radio never sleeps: `PARAM_WIFI_POWER` is deliberately ignored and `CYW43_NONE_PM` is re-applied after every bring-up, because the driver puts its own default back on each STA re-enable. `network_superviseLink()` runs from the main loop and rejoins on its own after a link loss, backing off 5 s to 60 s; it also probes the default gateway by ARP every 60 s, because both `cyw43_tcpip_link_status()` and `cyw43_wifi_link_status()` can report a healthy link when the radio has left the network.
 - `lwipopts.h` — the pool sizes carry the measurement that justifies them. `TCP_MSL` is 10 s, not lwIP's 60, because the server closes every connection and a 2-minute TIME_WAIT kept the pcb pool permanently full.
 - `sdcard.c`, `hw_config.c` — FatFs over SPI/SDIO via the bundled `fatfs-sdk`.
 - `display.c`, `display_term.c`, `term.c`, `u8g2/` — terminal-style display rendered into the Atari framebuffer at `$FAE0C0` and/or a local OLED.
