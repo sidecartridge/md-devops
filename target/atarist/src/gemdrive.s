@@ -81,6 +81,7 @@ CMD_FDELETE_CALL	equ ($41 + APP_GEMDRVEMUL)
 CMD_FSEEK_CALL		equ ($42 + APP_GEMDRVEMUL)
 CMD_FATTRIB_CALL	equ ($43 + APP_GEMDRVEMUL)
 CMD_DGETPATH_CALL	equ ($47 + APP_GEMDRVEMUL)
+CMD_FFORCE_CALL		equ ($46 + APP_GEMDRVEMUL)
 CMD_PEXEC_CALL		equ ($4B + APP_GEMDRVEMUL)
 CMD_PTERM_CALL		equ ($4C + APP_GEMDRVEMUL)
 CMD_FSFIRST_CALL	equ ($4E + APP_GEMDRVEMUL)
@@ -168,6 +169,9 @@ GEMDRIVE_PEXEC_ENVSTR		equ (APP_FREE_ADDR + $1504)
 ; basepage's memcpy never overlaps the header — see RP-side comment.
 GEMDRIVE_EXEC_HEADER		equ (APP_FREE_ADDR + $150C)
 GEMDRIVE_EXEC_PD		equ (APP_FREE_ADDR + $1534)
+GEMDRIVE_FFORCE_STATUS		equ (APP_FREE_ADDR + $1634)	; after the 256-byte basepage
+GEMDRIVE_FORCED			equ (APP_FREE_ADDR + $1638)	; per standard handle: GEMDRIVE handle.l (0 = none), forcing basepage.l
+GEMDRIVE_STD_HANDLES		equ 6				; standard handles 0-5
 
 ; ====================================================================
 ; MACROS
@@ -499,7 +503,7 @@ gemdrive_trap:
 	dc.w	.Fattrib-.gemdos_dispatch_table	; 0x43 Fattrib
 	dc.w	0				; 0x44
 	dc.w	0				; 0x45
-	dc.w	0				; 0x46
+	dc.w	.Fforce-.gemdos_dispatch_table	; 0x46 Fforce
 	dc.w	.Dgetpath-.gemdos_dispatch_table	; 0x47 Dgetpath
 	dc.w	0				; 0x48
 	dc.w	0				; 0x49
@@ -756,6 +760,7 @@ gemdrive_trap:
 	move.w	8(a0), d3			; handle
 	move.l	10(a0), d4			; bytes to write
 	move.l	14(a0), a4			; src buffer
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -862,6 +867,15 @@ gemdrive_trap:
 .Fclose:
 	move.w	8(a0), d3
 	and.l	#$FFFF, d3
+	move.w	d3, d6				; .resolve_forced_handle uses d0-d2
+	bsr	.resolve_forced_handle
+	cmp.w	d3, d6
+	beq.s	.Fclose_not_forced
+	move.w	d6, d3				; closing a forced standard handle only drops the alias;
+	clr.l	d4				; TOS then closes its own entry
+	send_sync CMD_FFORCE_CALL, 12
+	bra	.exec_old_handler
+.Fclose_not_forced:
 
 	detect_emulated_file_handler
 
@@ -877,6 +891,7 @@ gemdrive_trap:
 	move.l	8(a0), d4			; offset
 	move.w	12(a0), d3			; handle
 	move.w	14(a0), d5			; mode
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -898,6 +913,7 @@ gemdrive_trap:
 	move.w	8(a0), d3			; handle
 	move.l	10(a0), d4			; bytes requested
 	move.l	14(a0), a4			; caller dest buffer
+	bsr	.resolve_forced_handle		; a standard handle forced onto a GEMDRIVE file
 
 	detect_emulated_file_handler
 
@@ -961,6 +977,32 @@ gemdrive_trap:
 	rts
 
 ; ====================================================================
+; .Fforce — Fforce(std, handle). TOS refuses handles it did not
+; allocate, so GEMDRIVE keeps the alias of a standard handle onto one
+; of its files (the RP stores it, see .resolve_forced_handle). Forcing
+; a standard handle back to a TOS handle drops the alias and lets TOS
+; do the rest.
+; Args: 8(a0) = standard handle.w, 10(a0) = handle to force onto it.w
+; ====================================================================
+.Fforce:
+	move.w	8(a0), d3			; standard handle
+	cmp.w	#GEMDRIVE_STD_HANDLES, d3
+	bhs	.exec_old_handler
+	and.l	#$FFFF, d3
+	bsr	.run_basepage			; d4 = the forcing process
+	move.l	d4, d5
+	moveq	#0, d4
+	move.w	10(a0), d4			; handle to force onto it
+	cmp.w	(SHARED_VARIABLES+2+(SHARED_VAR_FIRST_FILE_DESCRIPTOR*4)), d4
+	blt.s	.Fforce_tos
+	send_sync CMD_FFORCE_CALL, 12
+	return_interrupt_l GEMDRIVE_FFORCE_STATUS
+.Fforce_tos:
+	moveq	#0, d4				; drop our alias, if any
+	send_sync CMD_FFORCE_CALL, 12
+	bra	.exec_old_handler
+
+; ====================================================================
 ; .Pterm — Pterm0, Ptermres and Pterm. TOS closes every file a process
 ; opened when it ends, and a crash ends through Pterm too. Have the RP
 ; close the GEMDRIVE files the ending process owns, then let TOS end it.
@@ -992,6 +1034,41 @@ gemdrive_trap:
 	move.l	$28(a5), a5			; p_run: &_run
 .rb_read:
 	move.l	(a5), d4
+	rts
+
+; ====================================================================
+; .resolve_forced_handle — if d3.w is a standard handle that the running
+; process, or one of its ancestors, forced onto a GEMDRIVE file with
+; Fforce, replace it with that file's handle. Uses d0-d2/a5.
+; ====================================================================
+.resolve_forced_handle:
+	cmp.w	#GEMDRIVE_STD_HANDLES, d3
+	bhs.s	.rf_done
+	moveq	#0, d0
+	move.w	d3, d0
+	lsl.w	#3, d0
+	lea	GEMDRIVE_FORCED, a5
+	move.l	0(a5,d0.w), d1			; the GEMDRIVE handle, 0 = not forced
+	beq.s	.rf_done
+	move.l	4(a5,d0.w), d2			; the process that forced it
+	move.l	d4, -(sp)
+	bsr	.run_basepage
+	moveq	#11, d0				; the running process or up to 11 ancestors
+.rf_parent:
+	cmp.l	d4, d2
+	beq.s	.rf_match
+	tst.l	d4
+	beq.s	.rf_no_match
+	move.l	d4, a5
+	move.l	$24(a5), d4			; p_parent
+	dbf	d0, .rf_parent
+.rf_no_match:
+	move.l	(sp)+, d4
+.rf_done:
+	rts
+.rf_match:
+	move.l	(sp)+, d4
+	move.w	d1, d3
 	rts
 
 ; ====================================================================

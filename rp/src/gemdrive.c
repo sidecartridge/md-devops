@@ -313,6 +313,27 @@ static void __not_in_flash_func(releaseFileSlot)(int idx) {
   fileTable[idx].inUse = false;
 }
 
+// Forget every Fforce alias whose file handle is `fd` (0: all of them) or
+// whose forcing process is `owner` (0: any).
+//
+// In flash, and never inlined into the handlers that run from RAM: it is not
+// on any hot path, and RAM code is short of room. Past 0x2000A000 the end of
+// the initialised data pushes the 8 KB-aligned command ring, and the whole
+// of .bss behind it, up by 8 KB, and the heap below its floor.
+static __noinline void unforceHandles(uint16_t fd, uint32_t owner) {
+  for (int std = 0; std < GEMDRIVE_FORCED_COUNT; std++) {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    uint32_t forced = READ_AND_SWAP_LONGWORD(appFreeAddress(), offset);
+    uint32_t forcer = READ_AND_SWAP_LONGWORD(appFreeAddress(), offset + 4);
+    if (forced == 0) continue;
+    if ((fd == 0 || forced == fd) && (owner == 0 || forcer == owner)) {
+      writeAppFreeLong(offset, 0);
+      writeAppFreeLong(offset + 4, 0);
+      DPRINTF("GEMDRIVE Fforce: standard handle %d released\n", std);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // DTA tracking
 // ---------------------------------------------------------------------------
@@ -475,6 +496,7 @@ static void __not_in_flash_func(handleResetGem)(void) {
       fileTable[i].inUse = false;
     }
   }
+  unforceHandles(0, 0);
   for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
     if (dtaTable[i].inUse) {
       if (dtaTable[i].hasDir) f_closedir(&dtaTable[i].dir);
@@ -1160,6 +1182,7 @@ static void __not_in_flash_func(handleFcloseCall)(uint16_t *payload) {
   FRESULT res = f_close(&slot->fp);
   sdcard_noteResult(res);
   releaseFileSlot(handle - GEMDRIVE_FIRST_FD);
+  unforceHandles(handle, 0);
   writeAppFreeWord(GEMDRIVE_FCLOSE_STATUS_OFFSET,
                    (res == FR_OK) ? 0 : (uint16_t)-37);
 }
@@ -1178,6 +1201,35 @@ static void __not_in_flash_func(handlePtermCall)(uint16_t *payload) {
       releaseFileSlot(i);
     }
   }
+  unforceHandles(0, basepage);
+}
+
+// Fforce(std, handle): make a standard handle an alias of a GEMDRIVE file
+// (handle 0: drop the alias). TOS cannot, it refuses any handle it did not
+// allocate. d3 = the standard handle, d4 = the GEMDRIVE handle, d5 = the
+// basepage of the forcing process. In flash, as unforceHandles.
+static __noinline void handleFforceCall(uint16_t *payload) {
+  uint16_t std = TPROTO_GET_PAYLOAD_PARAM16(payload);
+  uint32_t handle = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload) & 0xFFFFu;
+  uint32_t forcer = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
+  uint32_t status = 0;
+  if (std >= GEMDRIVE_FORCED_COUNT) {
+    status = (uint32_t)-37;  // EIHNDL
+  } else if (handle == 0) {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    writeAppFreeLong(offset, 0);
+    writeAppFreeLong(offset + 4, 0);
+    DPRINTF("GEMDRIVE Fforce: standard handle %u released\n", std);
+  } else if (fileSlotByHandle((uint16_t)handle) == NULL) {
+    status = (uint32_t)-37;  // EIHNDL
+  } else {
+    uint32_t offset = GEMDRIVE_FORCED_OFFSET + (uint32_t)std * 8u;
+    writeAppFreeLong(offset, handle);
+    writeAppFreeLong(offset + 4, forcer);
+    DPRINTF("GEMDRIVE Fforce: standard handle %u -> %lu (basepage %lx)\n",
+            std, (unsigned long)handle, (unsigned long)forcer);
+  }
+  writeAppFreeLong(GEMDRIVE_FFORCE_STATUS_OFFSET, status);
 }
 
 static void __not_in_flash_func(handleFseekCall)(uint16_t *payload) {
@@ -1590,6 +1642,9 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
     case GEMDRIVE_CMD_PTERM_CALL:
       handlePtermCall(payload);
       return;
+    case GEMDRIVE_CMD_FFORCE_CALL:
+      handleFforceCall(payload);
+      return;
     case GEMDRIVE_CMD_FSEEK_CALL:
       handleFseekCall(payload);
       return;
@@ -1682,6 +1737,8 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
 void __not_in_flash_func(gemdrive_init)(void) {
   for (int i = 0; i < GEMDRIVE_MAX_OPEN_FILES; i++) fileTable[i].inUse = false;
   for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) dtaTable[i].inUse = false;
+  // Outside the firmware image the window is not initialized.
+  unforceHandles(0, 0);
   chandler_addCB(gemdrive_command_cb);
   DPRINTF("GEMDRIVE callback registered.\n");
 }
