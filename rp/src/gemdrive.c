@@ -896,8 +896,13 @@ static void __not_in_flash_func(handleFattribCall)(uint16_t *payload) {
       writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET, (uint32_t)-36);
       return;
     }
+    // Inquire answers with what the file has. Set answers with what it was
+    // asked to set: that is what TOS's own Fattrib returns (`xchmod` ends
+    // with `return mod & 0xff`), and what Hatari's GEMDOS drive returns.
+    // The Compendium says "the file's old attributes", and contradicts
+    // itself in the same entry; the ROM and Hatari agree, so they win.
     writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET,
-                     (uint32_t)(uint8_t)fatAttr);
+                     (uint32_t)(newAttribs & 0xFF));
   } else {
     writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET,
                      (uint32_t)(uint8_t)info.fattrib);
