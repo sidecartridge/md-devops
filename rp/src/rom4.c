@@ -23,11 +23,11 @@ _Static_assert(ROM4_OFFSET + ROM4_SIZE <= CHANDLER_FRAMEBUFFER_OFFSET,
 // The RP keeps the window byte-pair swapped: the ST's byte i is the RP's
 // byte i ^ 1, so the halfword at an even offset holds the ST's word.
 static volatile uint16_t *area(void) {
-  return (volatile uint16_t *)((uint32_t)&__rom_in_ram_start__ + ROM4_OFFSET);
+  return (volatile uint16_t *)((uintptr_t)&__rom_in_ram_start__ + ROM4_OFFSET);
 }
 
 void rom4_init(void) {
-  uint32_t base = (uint32_t)&__rom_in_ram_start__;
+  uintptr_t base = (uintptr_t)&__rom_in_ram_start__;
   memset((void *)(base + ROM4_OFFSET), 0, ROM4_SIZE);
   // The magic last: a program that sees it can trust the other two.
   SET_SHARED_VAR(ROM4_SVAR_ADDRESS, rom4_getAddress(), base,
