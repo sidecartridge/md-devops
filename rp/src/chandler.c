@@ -211,15 +211,20 @@ static inline void __not_in_flash_func(chandler_consume_rom3_sample)(
   // Consumer 2: debug-byte filter. External programs
   // emit one byte per cartridge cycle by reading at $FBFF00 + c
   // (where c is the byte). The captured value's high byte is then
-  // 0xFF, low byte is c. Both consumers run on every captured
-  // sample — TPROTOCOL frames are temporally atomic so an
-  // overlapping debug capture doesn't confuse the parser, and an
-  // overlap between TPROTOCOL payloads and debug bytes is acceptable
-  // by design (printing the noise is fine; corruption is impossible).
+  // 0xFF, low byte is c. A command frame's own words reach this
+  // point too, and any of them whose m68k value has $7F in its high
+  // byte looks like a debug byte here (a file written through
+  // GEMDRIVE leaked one stray byte per 256 of a $7F-rich pattern),
+  // so a sample is only a debug byte while the parser is between
+  // frames: waiting for a header, or past its resync gap.
   // Pre-firmware-mode emits get dropped at the handler so menu-mode
   // activity never pollutes the diagnostic stream.
   if ((sample & 0xFF00u) == 0xFF00u) {
-    if (emul_isFirmwareMode()) {
+    bool betweenFrames =
+        (tprotocol_nextTPstep == HEADER_DETECTION) ||
+        ((uint32_t)(timer_hw->timerawl - tprotocol_last_header_found) >
+         PROTOCOL_READ_RESTART_MICROSECONDS);
+    if (betweenFrames && emul_isFirmwareMode()) {
       debugcap_emit((uint8_t)(sample & 0xFFu));
     }
   }
