@@ -1,5 +1,7 @@
 #include "reset.h"
 
+#include "health.h"
+
 void reset_device() {
   DPRINTF("Resetting the device\n");
 

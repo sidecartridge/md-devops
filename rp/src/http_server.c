@@ -1512,8 +1512,8 @@ static bool runner_resolve_relative(const char *input,
 // Runner sub-region writers. m68k can only READ the cartridge area;
 // the RP populates path / cmdline buffers in APP_FREE so the m68k
 // Runner can dereference them directly when it runs Pexec.
-static uint32_t runner_app_free_address(void) {
-  return (uint32_t)&__rom_in_ram_start__ + CHANDLER_APP_FREE_OFFSET;
+static uintptr_t runner_app_free_address(void) {
+  return (uintptr_t)&__rom_in_ram_start__ + CHANDLER_APP_FREE_OFFSET;
 }
 
 // Byte-pair-swapped write into the cartridge mirror. The bus
@@ -2295,7 +2295,7 @@ static void handle_runner_adv_jump(http_conn_t *c) {
 
   // Stash the address in shared-var slot 17 so the m68k VBL ISR can
   // read it indirectly when RUNNER_ADV_CMD_JUMP arrives.
-  uint32_t base = (uint32_t)&__rom_in_ram_start__;
+  uintptr_t base = (uintptr_t)&__rom_in_ram_start__;
   SET_SHARED_VAR(17 /* RUNNER_SVAR_ADV_JUMP_ADDR */, (uint32_t)addr,
                  base, CHANDLER_SHARED_VARIABLES_OFFSET);
 
@@ -2391,7 +2391,7 @@ static bool adv_load_drain_pbuf(http_conn_t *c, struct pbuf *p, size_t off,
 // the destination cursor and reset the chunk cursor. Returns false
 // on per-chunk timeout (1 s).
 static bool adv_load_dispatch_chunk(http_conn_t *c) {
-  uint32_t base = (uint32_t)&__rom_in_ram_start__;
+  uintptr_t base = (uintptr_t)&__rom_in_ram_start__;
   uint32_t len = c->adv_load_chunk_pos;
   if (len == 0) return true;
   emul_clearRunnerAdvLoadAck();

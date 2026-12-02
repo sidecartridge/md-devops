@@ -128,11 +128,11 @@ static char __not_in_flash_func(resolveDriveLetter)(void) {
 // (filename) use memcpy + CHANGE_ENDIANESS_BLOCK16.
 // ---------------------------------------------------------------------------
 
-static uint32_t __not_in_flash_func(sharedBaseAddress)(void) {
-  return (uint32_t)&__rom_in_ram_start__;
+static uintptr_t __not_in_flash_func(sharedBaseAddress)(void) {
+  return (uintptr_t)&__rom_in_ram_start__;
 }
 
-static uint32_t __not_in_flash_func(appFreeAddress)(void) {
+static uintptr_t __not_in_flash_func(appFreeAddress)(void) {
   return sharedBaseAddress() + CHANDLER_APP_FREE_OFFSET;
 }
 
@@ -395,7 +395,7 @@ static void __not_in_flash_func(clearDtaFound)(uint16_t errorCode) {
 // ---------------------------------------------------------------------------
 
 static void __not_in_flash_func(publishDriveAndReentry)(uint8_t driveNumber, char driveLetter) {
-  uint32_t base = sharedBaseAddress();
+  uintptr_t base = sharedBaseAddress();
   SET_SHARED_VAR(GEMDRIVE_SVAR_DRIVE_NUMBER, driveNumber, base,
                  CHANDLER_SHARED_VARIABLES_OFFSET);
   SET_SHARED_VAR(GEMDRIVE_SVAR_DRIVE_LETTER, (uint32_t)(uint8_t)driveLetter,
@@ -1526,7 +1526,7 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
   effectiveReloc &= ~0x3u;
   effectiveMemtop &= ~0x3u;
 
-  uint32_t base = sharedBaseAddress();
+  uintptr_t base = sharedBaseAddress();
   SET_SHARED_VAR(GEMDRIVE_SVAR_RELOC_ADDR, effectiveReloc, base,
                  CHANDLER_SHARED_VARIABLES_OFFSET);
   SET_SHARED_VAR(GEMDRIVE_SVAR_MEMTOP, effectiveMemtop, base,
