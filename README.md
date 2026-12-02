@@ -1172,6 +1172,17 @@ it enforces the 10 KB `BOOT.BIN` cap and is much faster than
 the top-level build (which also re-pins SDK submodules and
 recompiles the entire RP firmware).
 
+### Running it in Hatari, without the hardware
+
+[EmuMD](https://github.com/neilrackett/emumd) builds the firmware's
+own C code for your computer and runs it in its fork of Hatari,
+with a Multi-device on the cartridge port and a folder as the
+microSD card. GEMDRIVE, the Runner, the setup menu and the HTTP API
+(with `sidecart.py`) all work there, on an ST, an STE and a Mega
+STE: `tools/dev/emu_check.py` boots all three and checks them.
+Timing, USB and the radio still need the device. See
+[`emu/README.md`](emu/README.md) for the set-up.
+
 ## License
 
 The source code of the project is licensed under the GNU

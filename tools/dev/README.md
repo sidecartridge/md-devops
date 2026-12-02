@@ -142,6 +142,25 @@ ST to `[U]` still need a person (`--manual`; they are skipped otherwise). The ma
 a `debug` build. `--json` writes the results with the build ID and the console log since the last
 boot.
 
+## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
+
+Without the hardware, EmuMD runs the firmware's own C code and cartridge in its fork of Hatari (see
+`emu/README.md` for the set-up and what it does not show):
+
+```bash
+tools/dev/build_hatari_fork.sh                 # once, and after moving the emu/emumd pin
+tools/dev/emu_check.py                         # build, boot ST / STE / Mega STE, PASS or FAIL
+tools/dev/emu_check.py --machine ste --run target/atarist/test/gemdos-io/dist/GDTEST.TOS
+tools/dev/mdfw.sh run --no-user-config         # EmuMD's mdfw with this project's Hatari
+python3 tools/dev/md_settings.py FLASH --global -o OUT WIFI_MODE=1   # settings in a flash file
+```
+
+`emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), the Runner,
+programs run through `sidecart.py`, and resets, and keeps each run's log, screenshot, debug
+channel and card in `tools/dev/logs/emu/`. Like `smoke.py`, it tests the app itself, so it is the
+one other tool here that uses the app's HTTP API. Use it first for logic and the ST side; the
+device stays the sign-off.
+
 ## Other tools
 
 - `measure_builds.sh` builds each build type out of tree with `-fstack-usage` and
