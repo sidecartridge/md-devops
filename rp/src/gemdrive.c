@@ -887,21 +887,24 @@ static void __not_in_flash_func(handleFdeleteCall)(uint16_t *payload) {
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
   getLocalFullPathname(atari, sdPath, sizeof(sdPath));
   // f_unlink removes empty folders too: Fdelete must only remove a file.
+  // TOS looks the name up as a plain file (xunlink in fsopnclo.c), so a
+  // folder, a missing file and a missing folder all answer EFILNF (-33);
+  // only a read-only file gives EACCDN (-36).
   FILINFO info;
   FRESULT res = f_stat(sdPath, &info);
   if (res == FR_OK && (info.fattrib & AM_DIR)) {
-    res = FR_DENIED;
+    res = FR_NO_FILE;
   } else if (res == FR_OK) {
     res = f_unlink(sdPath);
   }
   sdcard_noteResult(res);
   uint32_t status;
-  if (res == FR_OK || res == FR_NO_FILE) {
-    status = 0;  // source treats FR_NO_FILE as success
+  if (res == FR_OK) {
+    status = 0;
+  } else if (res == FR_NO_FILE || res == FR_NO_PATH) {
+    status = (uint32_t)-33;  // EFILNF
   } else if (res == FR_DENIED) {
     status = (uint32_t)-36;
-  } else if (res == FR_NO_PATH) {
-    status = (uint32_t)-34;
   } else if (res == FR_NOT_ENOUGH_CORE) {
     status = (uint32_t)-39;  // ENSMEM
   } else {
@@ -1324,7 +1327,8 @@ static void __not_in_flash_func(handleFseekCall)(uint16_t *payload) {
       newPos = (int64_t)f_size(&slot->fp) + offset;
       break;
     default:
-      writeAppFreeLong(GEMDRIVE_FSEEK_STATUS_OFFSET, (uint32_t)-64);  // ERANGE
+      // An unknown mode is EINVFN (-32) in TOS (xlseek in fsopnclo.c).
+      writeAppFreeLong(GEMDRIVE_FSEEK_STATUS_OFFSET, (uint32_t)-32);  // EINVFN
       return;
   }
   // TOS refuses a seek outside the file with ERANGE and leaves the position
