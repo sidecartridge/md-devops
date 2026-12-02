@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Boot the DevOps firmware in EmuMD's Hatari and check it end to end.
+
+For each machine it builds a fresh microSD folder and flash in
+tools/dev/logs/emu/<time>-<machine>/, lets the firmware's first run write its
+settings (the seed run), turns Wi-Fi on in the Booster's settings (as the
+Booster does on a device), then boots again with the firmware's port 80
+reachable from this computer and checks, in order:
+
+  gemdrive   the firmware has its GEMDRIVE folder ready
+  http       the HTTP API answers GET /api/v1/ping
+  runner     the boot countdown has started the Runner on the ST
+             (--mode g instead presses [G] on the menu: GEMDRIVE installs and
+             TOS goes on to the desktop)
+  run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
+  reset      (with --reset warm|cold) the ST is reset and boots into the
+             firmware again
+
+It saves a screenshot of the ST's screen at the end of each machine's run
+(screen.png) and what programs sent on the debug channel ($FBFF00 + byte)
+(debug.txt), and prints PASS or FAIL per machine; the exit code is 1 if any
+machine failed. A PASS only says the milestones were reached: what a program
+shows on the screen still needs someone to look at the screenshot.
+
+EmuMD times nothing: the bus, timing, USB and the radio are for the device.
+
+Usage:
+  tools/dev/emu_check.py                          ST, STE and Mega STE
+  tools/dev/emu_check.py --machine ste --run target/atarist/test/hello-debug/dist/HELLODBG.TOS
+  tools/dev/emu_check.py --mode g --reset warm    [G], then a warm reset
+  tools/dev/emu_check.py --no-build --keep 30     keep each run up 30 s more
+"""
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+DEV = Path(__file__).resolve().parent
+ROOT = DEV.parent.parent
+sys.path.insert(0, str(DEV))
+import md_settings  # noqa: E402
+
+MDFW = [str(DEV / "mdfw.sh")]
+SIDECART = [sys.executable, str(ROOT / "cli" / "sidecart.py")]
+MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
+    "st": ("st", "emu/tos/tos104uk.img"),
+    "ste": ("ste", "emu/tos/tos162uk.img"),
+    "megaste": ("megaste", "emu/tos/tos206uk.img"),
+}
+FIRST_PORT = 8080
+
+
+class Run:
+    """One machine's check: its folder, its Hatari, its milestones."""
+
+    def __init__(self, machine, port, args, stamp):
+        self.machine, self.port, self.args = machine, port, args
+        self.work = DEV / "logs" / "emu" / f"{stamp}-{machine}"
+        self.sd, self.flash = self.work / "sd", self.work / "flash.bin"
+        self.log, self.fifo = self.work / "run.log", self.work / "cmd.fifo"
+        self.results = []  # (name, ok, detail)
+
+    def mdfw_run(self, frames, log, options, extra=(), timeout=None):
+        hatari, tos = MACHINES[self.machine]
+        cmd = MDFW + ["run", "--headless", "--no-user-config", "-V",
+                      "--frames", str(frames), "--machine", hatari,
+                      "--tos", str(ROOT / tos), "--sd", str(self.sd),
+                      "--log", str(log), "--timeout", str(timeout or 600)]
+        for opt in options:  # flash= last: older EmuMDs read it to the end
+            cmd += ["-O", opt]
+        if extra:
+            cmd += ["--"] + list(extra)
+        # Its own process group: Hatari ignores SIGTERM, and killing mdfw
+        # alone would leave it running and holding its port.
+        return subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+
+    def stop(self, proc):
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+    def record(self, name, ok, detail=""):
+        self.results.append((name, ok, detail))
+        print(f"  {self.machine:8} {'PASS' if ok else 'FAIL'}  {name}  {detail}",
+              flush=True)
+        return ok
+
+    def wait_log(self, text, timeout, count=1):
+        end = time.time() + timeout
+        while time.time() < end:
+            if (self.log.exists()
+                    and self.log.read_text(errors="replace").count(text) >= count):
+                return True
+            if self.proc.poll() is not None or self.halted():
+                return False
+            time.sleep(0.5)
+        return False
+
+    def halted(self):
+        return self.log.exists() and "CPU halted" in self.log.read_text(errors="replace")
+
+    def debug_stream(self):
+        """curl copying the HTTP debug stream to debug.txt, until terminated."""
+        url = f"http://127.0.0.1:{self.port}/api/v1/debug/log"
+        return subprocess.Popen(["curl", "-s", "--no-buffer", "-o",
+                                 str(self.work / "debug.txt"), url])
+
+    def http(self, path, timeout=3):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        with urllib.request.urlopen(url, timeout=timeout) as reply:
+            return reply.read().decode(errors="replace")
+
+    def cli(self, *argv):
+        out = subprocess.run(SIDECART + ["--host", f"127.0.0.1:{self.port}"]
+                             + list(argv), capture_output=True, text=True,
+                             timeout=60)
+        return out.returncode, (out.stdout + out.stderr).strip()
+
+    def hatari(self, command):
+        with open(self.fifo, "w") as fifo:  # one command per write
+            fifo.write(command + "\n")
+        time.sleep(0.5)
+
+    def check(self):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                return self.record("start", False, f"port {self.port} is taken: "
+                                   "another Hatari still running?")
+        if self.work.exists():
+            shutil.rmtree(self.work)
+        (self.sd / "devops").mkdir(parents=True)
+
+        # Seed: the firmware's first run writes its settings to flash.
+        seed = self.mdfw_run(300, self.work / "seed.log", [f"flash={self.flash}"],
+                             timeout=180)
+        self.stop(seed)
+        if not self.flash.exists():
+            return self.record("seed", False, "no flash written")
+        self.flash.write_bytes(md_settings.set_values(
+            self.flash.read_bytes(), {"WIFI_MODE": "1"}, md_settings.GLOBAL))
+        for prog in self.args.run or []:
+            shutil.copy(prog, self.sd / "devops" / Path(prog).name)
+
+        self.proc = self.mdfw_run(
+            10 ** 6, self.log,
+            [f"wifi_forward=tcp:{self.port}:80", f"flash={self.flash}"],
+            ["--cmd-fifo", str(self.fifo), "--screenshot-dir", str(self.work),
+             "--confirm-quit", "false"],
+            timeout=self.args.timeout)
+        try:
+            self.milestones()
+        finally:
+            if self.args.keep:
+                time.sleep(self.args.keep)
+            if self.proc.poll() is None and self.fifo.exists():
+                self.hatari("hatari-shortcut screenshot")
+                time.sleep(1)
+                self.hatari("hatari-shortcut quit")
+            self.stop(self.proc)
+            shots = sorted(self.work.glob("grab*.png"))
+            if shots:
+                shots[-1].rename(self.work / "screen.png")
+
+    def milestones(self):
+        if not self.record("gemdrive", self.wait_log(
+                "GEMDRIVE folder '/devops' ready.", 60)):
+            return
+        ok = self.wait_log("http_server: listening on :80", 60)
+        if ok:
+            try:
+                ok = '"ok":true' in self.http("/api/v1/ping")
+            except OSError as err:
+                ok = False
+                print(f"    {err}")
+        if not self.record("http", ok, f"port {self.port}"):
+            return
+        if self.args.mode == "g":
+            # The menu is up once the app loop runs; [G] before the countdown.
+            ok = self.wait_log("Start the app loop here", 60)
+            if ok:
+                self.hatari("hatari-event keypress 0x22")  # G
+                ok = self.wait_log("GEMDRIVE SAVE_VECTORS", 60)
+                time.sleep(8)  # TOS on to the desktop, for the screenshot
+                ok = ok and "Runner: HELLO" not in self.log.read_text(errors="replace")
+            self.record("gemdrive mode", ok)
+            return self.reset()
+        if not self.record("runner", self.wait_log("Runner: HELLO", 120)):
+            return
+        self.run_programs()
+        self.reset()
+
+    def reset(self):
+        if not self.args.reset:
+            return
+        boots = self.log.read_text(errors="replace").count("GEMDRIVE HELLO")
+        self.hatari(f"hatari-shortcut {self.args.reset}reset")
+        self.record(f"{self.args.reset} reset",
+                    self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
+
+    def run_programs(self):
+        reader = self.debug_stream()
+        time.sleep(1)  # the stream shows only what comes after it opens
+        try:
+            for count, prog in enumerate(self.args.run or [], start=1):
+                name = Path(prog).name
+                rc, out = self.cli("runner", "run", name)
+                ok = rc == 0 and self.wait_log("Runner: EXECUTE done", 120, count)
+                if ok:
+                    rc, out = self.cli("runner", "status")
+                    ok = f"/{name} (exit=0)".upper() in out.upper()
+                elif self.halted():
+                    out = "the ST halted (double bus error): see run.log"
+                self.record(f"run {name}", ok, out.splitlines()[-1] if out else "")
+                if self.halted():
+                    break
+        finally:
+            time.sleep(1)
+            reader.terminate()
+            reader.wait()
+
+    @property
+    def passed(self):
+        return bool(self.results) and all(ok for _, ok, _ in self.results)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--machine", choices=list(MACHINES) + ["all"], default="all")
+    ap.add_argument("--run", action="append", metavar="PROG",
+                    help="a .TOS/.PRG to run through the Runner (repeatable)")
+    ap.add_argument("--mode", choices=["u", "g"], default="u",
+                    help="u: let the countdown start the Runner (default); "
+                    "g: press [G] on the menu")
+    ap.add_argument("--reset", choices=["warm", "cold"],
+                    help="reset the ST at the end and check it boots again")
+    ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
+    ap.add_argument("--keep", type=int, default=0, metavar="SECONDS",
+                    help="keep each run up this long after its checks")
+    ap.add_argument("--timeout", type=int, default=600,
+                    help="stop each Hatari after this long (seconds)")
+    args = ap.parse_args()
+
+    if not args.no_build:
+        build = subprocess.run(MDFW + ["build"], cwd=ROOT)
+        if build.returncode != 0:
+            return build.returncode
+    machines = list(MACHINES) if args.machine == "all" else [args.machine]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    runs = [Run(m, FIRST_PORT + i, args, stamp) for i, m in enumerate(machines)]
+    threads = [threading.Thread(target=r.check) for r in runs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    print()
+    for r in runs:
+        print(f"{'PASS' if r.passed else 'FAIL'}  {r.machine:8} {r.work.relative_to(ROOT)}")
+    return 0 if all(r.passed for r in runs) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
