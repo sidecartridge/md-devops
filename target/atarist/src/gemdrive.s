@@ -112,6 +112,7 @@ PRG_STRUCT_SIZE		equ 28
 PRG_MAGIC_NUMBER	equ $601A
 
 ; --- GEMDOS error codes ---
+GEMDOS_EPLFMT		equ -66	; Invalid program load format
 GEMDOS_EIO_READ		equ -93
 GEMDOS_EIO_WRITE	equ -92
 
@@ -794,8 +795,13 @@ gemdrive_trap:
 
 .fwrite_chunk_ok:
 	move.l	GEMDRIVE_WRITE_BYTES, d2	; bytes RP actually wrote
-	tst.l	d2				; nothing written: the RP failed
-	ble.s	.fwrite_failed			; (0 would loop here for ever)
+	; The RP answers with the bytes it wrote, fewer than asked (0 included)
+	; when the card is full, or a negative GEMDOS code when the write failed.
+	; Only a positive count is progress: subtracting a negative code would
+	; grow the remaining count, and a zero would repeat the chunk, and both
+	; kept the ST in this loop for ever.
+	tst.l	d2
+	ble.s	.fwrite_no_progress
 	add.l	d2, a4
 	add.l	d2, d6
 	sub.l	d2, d4
@@ -804,6 +810,15 @@ gemdrive_trap:
 
 .fwrite_done:
 	move.l	d6, d0
+	return_rte
+
+.fwrite_no_progress:
+	; As TOS does: once something was written, report the short count and
+	; let the caller see that it is short; with nothing written, return the
+	; RP's error code (or 0 for a full card).
+	tst.l	d6
+	bne.s	.fwrite_done
+	move.l	d2, d0
 	return_rte
 
 ; ====================================================================
@@ -1159,10 +1174,17 @@ gemdrive_trap:
 
 .pexec_close_exit_fix_hdr_buf:
 	lea	32(sp), sp
+	; The header could not be read (d0 negative: pass the error on) or is not
+	; a program: short, empty, or without the $601A magic. Returning the
+	; Fclose status here told the caller the program had run.
+	tst.l	d0
+	bmi.s	.pexec_hdr_error
+	moveq	#GEMDOS_EPLFMT, d0
+.pexec_hdr_error:
+	move.l	d0, -(sp)			; Keep the error across the close
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	send_sync CMD_FCLOSE_CALL, 2
-	move.w	GEMDRIVE_FCLOSE_STATUS, d0
-	ext.l	d0
+	move.l	(sp)+, d0
 	bra	.pexec_exit
 
 ; ====================================================================

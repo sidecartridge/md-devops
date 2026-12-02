@@ -979,7 +979,7 @@ static void __not_in_flash_func(handleWriteBuffCall)(uint16_t *payload) {
 
   GemFileSlot *slot = fileSlotByHandle(handle);
   if (slot == NULL) {
-    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, 0);
+    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)-37);  // EIHNDL
     return;
   }
 
@@ -1028,10 +1028,12 @@ static void __not_in_flash_func(handleWriteBuffCall)(uint16_t *payload) {
   gemdrive_stallIfRequested();
 #endif
   if (res != FR_OK) {
-    // Zero tells the ST the write failed; its loop returns EIO rather than
-    // retrying a chunk this side may already have written.
+    // A negative GEMDOS code tells the ST the write failed: it stops there
+    // and reports it, or the short count when earlier chunks went through,
+    // rather than retrying a chunk this side may already have written. Zero
+    // is what a full card answers: nothing written, and no error.
     DPRINTF("GEMDRIVE Fwrite: handle=%u fr=%d\n", (unsigned)handle, (int)res);
-    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, 0);
+    writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)-65);  // EINTRN
     return;
   }
   writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)bw);
