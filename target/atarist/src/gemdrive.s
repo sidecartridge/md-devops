@@ -101,6 +101,7 @@ GEMDOS_Dsetdrv		equ $E
 GEMDOS_Fgetdta		equ $2F
 GEMDOS_Pexec		equ $4B
 GEMDOS_Mfree		equ $49
+GEMDOS_Sversion		equ $30
 
 ; --- Pexec mode codes ---
 PE_LOAD_GO		equ 0
@@ -287,6 +288,14 @@ gd_blob:
 install_entry:
 	movem.l	d0-d7/a0-a6, -(sp)
 
+	; GEMDOS's version, for .Pexec: below $1500 (TOS 1.00 and 1.02) there
+	; is no PE_GO_AND_FREE. Asked once here, where it costs nothing.
+	move.w	#GEMDOS_Sversion, -(sp)
+	trap	#1
+	addq.l	#2, sp
+	lea	gemdos_version(pc), a0
+	move.w	d0, (a0)
+
 	; XBIOS Setexc(VEC_GEMDOS, &gemdrive_trap). PC-relative lea gives
 	; the runtime address; that's the value we want in the vector.
 	lea	gemdrive_trap(pc), a0
@@ -374,6 +383,18 @@ hello_msg:
 ; retried chunk and a new one look identical on the wire.
 	cnop	0,4
 write_seq:
+	dc.l	0
+
+; gemdos_version — Sversion, read by install_entry.
+gemdos_version:
+	dc.w	0
+
+; pexec_restore — where a PE_GO on TOS 1.00 and 1.02 returns to once
+; .pexec_mshrink_exit has released the child's memory: the PC of the
+; caller's Pexec frame. A cell in the blob rather than in the cartridge
+; window, which only the RP writes.
+	cnop	0,4
+pexec_restore:
 	dc.l	0
 	even
 
@@ -1094,10 +1115,8 @@ gemdrive_trap:
 
 ; ====================================================================
 ; .Pexec — load and execute a PRG file. Direct port of
-; md-drives-emulator/target/atarist/src/gemdrive.s with the TOS 1.00
-; PE_GO trampoline removed (we always assume PE_GO_AND_FREE works,
-; i.e. TOS 1.04+ — the user can ramp this back if old TOS support
-; matters).
+; md-drives-emulator/target/atarist/src/gemdrive.s, the TOS 1.00 and
+; 1.02 PE_GO trampoline included (.pexec_mshrink_exit).
 ;
 ; Args (on the args frame at a0):
 ;   8(a0)   mode.w   (0=LOAD_GO, 3=LOAD only, 4=GO, 5=BASEPAGE, 6=GOFREE)
@@ -1258,12 +1277,52 @@ gemdrive_trap:
 
 	; PE_LOAD_GO: rewrite the caller's args frame to PE_GO_AND_FREE
 	; semantics and fall back to old_handler so TOS does the actual jump.
+	; Before continuing, we need to figure out if PE_GO_AND_FREE is
+	; implemented or not; if so, do not trap the exit of the PE_GO call.
 	move.l	GEMDRIVE_PEXEC_STACK_ADDR, a0
 	move.w	#PE_GO_AND_FREE, 8(a0)
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1500, d0			; TOS 1.04 or later: PE_GO_AND_FREE exists
+	bhs.s	.pexec_go_and_free_exists
+
+	; Hack for TOS 1.00 and 1.02: trap the exit of the classic PE_GO by
+	; making the Pexec trap's RTE return to .pexec_mshrink_exit, which
+	; goes on to where the caller would have.
+	move.l	GD_CALLER_SP(sp), a1		; the caller's stack, at its a6
+	lea	pexec_restore(pc), a2
+	move.l	6(a1), (a2)			; the PC of its frame, after a6 and SR
+	lea	.pexec_mshrink_exit(pc), a2
+	move.l	a2, 6(a1)
+	move.w	#PE_GO, 8(a0)			; overwrite the mode with PE_GO
+
+.pexec_go_and_free_exists:
+	; The GO_AND_FREE also releases the memory of the new process; the
+	; GO does not, and it must be released by hand.
 	clr.l	10(a0)
 	move.l	GEMDRIVE_EXEC_PD, 14(a0)
 	clr.l	18(a0)
 	bra	.exec_old_handler
+
+; The code here is executed when the PE_GO is finished. PE_GO leaves the
+; child's memory to whoever called Pexec, so release it here.
+;
+; This code gets control from the RTE of the Pexec trap, so it runs in the mode
+; the caller was in: supervisor when the desktop or the AES starts a program,
+; user mode when an ordinary program does. Nothing here may touch the first
+; 2 KB of memory, which is a bus error in user mode, and nothing here talks to
+; the device: in md-drives-emulator, whose sender reads _dskbufp at $4C6, a
+; reentry lock around the Mfree bombed every user-mode program that started
+; another one on TOS 1.00 and 1.02. Nor is one needed, since Mfree is not a
+; call this driver takes.
+.pexec_mshrink_exit:
+	movem.l	d0-d7/a0-a6, -(sp)		; d0 is the child's exit code: keep it
+	move.l	GEMDRIVE_EXEC_PD, -(sp)		; the child's basepage
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1				; release the child's memory
+	addq.l	#6, sp
+	movem.l	(sp)+, d0-d7/a0-a6		; Restore registers, Pexec's answer included
+	move.l	pexec_restore(pc), -(sp)
+	rts
 
 .pexec_exit_load:
 	move.l	GEMDRIVE_EXEC_PD, d0
