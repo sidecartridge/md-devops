@@ -64,6 +64,7 @@ docs/epics/
 cli/__pycache__/
 tools/dev/logs/
 tools/dev/builds/
+.DS_Store
 
 # EmuMD: the emulated microSD card, the TOS images linked from elsewhere, and
 # what tools/dev/mdfw.sh generates from rp/src/sdcard.c
