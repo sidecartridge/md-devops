@@ -57,6 +57,11 @@ extern unsigned char __rom_in_ram_start__[];
 #define HTTP_PATH_BUF_BYTES 192
 #define HTTP_QUERY_BUF_BYTES 192
 
+// JSON bodies that echo one or two normalised paths (each at most
+// HTTP_PATH_BUF_BYTES - 1 characters) plus the envelope around them.
+#define HTTP_ONE_PATH_BODY_BYTES (HTTP_PATH_BUF_BYTES + 64)
+#define HTTP_TWO_PATH_BODY_BYTES (2 * HTTP_PATH_BUF_BYTES + 64)
+
 // Listing cap. The listing streams in chunks of up to 1 KB, so the response
 // buffer only limits entries per chunk, not the listing.
 #define HTTP_LISTING_MAX_ENTRIES 1000
@@ -166,9 +171,10 @@ typedef struct http_conn {
   FIL upload_file;
   bool upload_file_open;
   bool upload_was_overwrite;       // true -> reply 200, false -> 201 Created
+  bool upload_to_temp;             // upload_abs is the temporary file
   uint32_t upload_received;        // bytes already written to file
   char upload_norm[HTTP_PATH_BUF_BYTES];      // for response Location: /api/v1/gemdrive/files<rel>
-  char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // for cleanup f_unlink
+  char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // file being written; for cleanup f_unlink
 
   // Streaming Advanced-Runner load state. Active while
   // state == HC_STREAM_LOAD. Bytes arrive from the HTTP body in pbuf
@@ -744,12 +750,23 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
     return;
   }
 
+  // A path or query cut to fit its buffer names a different file, and a PUT
+  // or DELETE would act on that one, so refuse it rather than truncate.
   char *qmark = strchr(uri, '?');
   if (qmark != NULL) {
     *qmark = '\0';
-    snprintf(c->query, sizeof(c->query), "%s", qmark + 1);
+    int qn = snprintf(c->query, sizeof(c->query), "%s", qmark + 1);
+    if (qn < 0 || (size_t)qn >= sizeof(c->query)) {
+      write_error(c, 414, "URI Too Long", "uri_too_long",
+                  "Query string too long");
+      return;
+    }
   }
-  snprintf(c->path, sizeof(c->path), "%s", uri);
+  int pn = snprintf(c->path, sizeof(c->path), "%s", uri);
+  if (pn < 0 || (size_t)pn >= sizeof(c->path)) {
+    write_error(c, 414, "URI Too Long", "uri_too_long", "URL path too long");
+    return;
+  }
 
   // Headers
   char *p = eol + 2;  // past CRLF
@@ -1001,6 +1018,11 @@ static const char *get_gemdrive_folder(void) {
 // separated relative path with leading slash. Collapses "//" and "/.",
 // strips trailing "/". Rejects "..", non-ASCII, and control chars.
 // Result is always "/" or "/foo[/bar...]" — never empty.
+//
+// '\' separates segments exactly like '/'. FatFs treats it as a separator
+// too and follows "..", so splitting on '/' alone let "\.." through to
+// FatFs and out of the GEMDRIVE folder. It also keeps the ST's own form
+// (`GAMES\ARKANOID`) working, and the result never contains a '\'.
 typedef enum {
   NORM_OK = 0,
   NORM_BAD_PATH,
@@ -1022,12 +1044,12 @@ static norm_status_t normalize_rel(const char *rel, char *out,
   out[0] = '\0';
 
   // Skip a single leading slash (we always re-emit one).
-  if (rel[i] == '/') i++;
+  if (rel[i] == '/' || rel[i] == '\\') i++;
 
   while (rel[i] != '\0') {
     // Find next segment end.
     size_t seg_start = i;
-    while (rel[i] != '\0' && rel[i] != '/') {
+    while (rel[i] != '\0' && rel[i] != '/' && rel[i] != '\\') {
       char ch = rel[i];
       if ((unsigned char)ch < 0x20 || (unsigned char)ch >= 0x80) {
         return NORM_BAD_PATH;
@@ -1057,7 +1079,7 @@ static norm_status_t normalize_rel(const char *rel, char *out,
       }
       out[out_len] = '\0';
     }
-    if (rel[i] == '/') i++;
+    if (rel[i] == '/' || rel[i] == '\\') i++;
   }
 
   if (out_len == 0) {
@@ -1509,7 +1531,9 @@ static bool runner_resolve_relative(const char *input,
                                                           size_t out_cap) {
   if (input == NULL || out == NULL || out_cap == 0) return false;
   size_t in_len = strlen(input);
-  if (input[0] == '/') {
+  // A leading '\' is absolute too: the m68k gets the path as typed, and
+  // GEMDOS reads `\GAMES` as the drive root's GAMES, not the cwd's.
+  if (input[0] == '/' || input[0] == '\\') {
     if (in_len + 1 > out_cap) return false;
     memcpy(out, input, in_len + 1);
     return true;
@@ -3393,6 +3417,23 @@ static void handle_files_list(http_conn_t *c) {
     return;
   }
 
+  // Canonical normalised path to echo in the envelope, and the first
+  // chunk's envelope opener. Built before anything is opened or sent, so a
+  // path that does not fit is still an error response, not a 200 that
+  // closes with no body.
+  static char norm[HTTP_PATH_BUF_BYTES];
+  if (normalize_rel(rel, norm, sizeof(norm)) != NORM_OK) {
+    norm[0] = '/';
+    norm[1] = '\0';
+  }
+  static char prefix[HTTP_ONE_PATH_BODY_BYTES];
+  int pn = snprintf(prefix, sizeof(prefix),
+                    "{\"ok\":true,\"path\":\"%s\",\"entries\":[", norm);
+  if (pn < 0 || (size_t)pn >= sizeof(prefix)) {
+    write_error(c, 400, "Bad Request", "bad_path", "Path too long");
+    return;
+  }
+
   FILINFO info;
   FRESULT fr = f_stat(abs_path, &info);
   if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
@@ -3422,13 +3463,6 @@ static void handle_files_list(http_conn_t *c) {
   c->stream_truncated = false;
   c->stream_body_done = false;
 
-  // Canonical normalised path to echo in the envelope.
-  static char norm[HTTP_PATH_BUF_BYTES];
-  if (normalize_rel(rel, norm, sizeof(norm)) != NORM_OK) {
-    norm[0] = '/';
-    norm[1] = '\0';
-  }
-
   // Send status line + headers (chunked encoding, no Content-Length).
   int hn = snprintf(c->resp, sizeof(c->resp),
                     "HTTP/1.1 200 OK\r\n"
@@ -3457,13 +3491,6 @@ static void handle_files_list(http_conn_t *c) {
   }
 
   // First chunk: envelope opener + first batch of entries.
-  char prefix[80];
-  int pn = snprintf(prefix, sizeof(prefix),
-                    "{\"ok\":true,\"path\":\"%s\",\"entries\":[", norm);
-  if (pn < 0 || (size_t)pn >= sizeof(prefix)) {
-    conn_close(c);
-    return;
-  }
   size_t body_len =
       stream_build_body(c, prefix, c->resp, sizeof(c->resp));
   if (stream_send_chunk(c, c->resp, body_len) != ERR_OK) {
@@ -3569,10 +3596,11 @@ static void handle_folder_create(http_conn_t *c, const char *url_rel) {
     return;
   }
 
-  char body[200];
+  char body[HTTP_ONE_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body), "{\"ok\":true,\"path\":\"%s\"}\n",
                    norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   char extra[256];
   int en = snprintf(extra, sizeof(extra),
                     "Location: /api/v1/gemdrive/folders%s\r\n", norm);
@@ -3696,11 +3724,12 @@ static void handle_folder_rename(http_conn_t *c, const char *url_rel) {
 
   // No-op rename.
   if (strcmp(src_norm, dst_norm) == 0) {
-    char body[256];
+    char body[HTTP_TWO_PATH_BODY_BYTES];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                      dst_norm);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
     return;
   }
@@ -3756,11 +3785,12 @@ static void handle_folder_rename(http_conn_t *c, const char *url_rel) {
     return;
   }
 
-  char body[400];
+  char body[HTTP_TWO_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                    dst_norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   write_response(c, 200, "OK", "application/json", body, (size_t)n);
 }
 
@@ -4031,6 +4061,57 @@ static void handle_file_download(http_conn_t *c,
 // HC_STREAM_UPLOAD and srv_recv_cb's upload branch keeps writing
 // each pbuf chunk to the file until Content-Length bytes are in.
 
+// An overwrite is written to a temporary file in the target's folder and
+// only replaces the target once the whole body is on the card:
+// FA_CREATE_ALWAYS on the target itself truncated it before any byte
+// arrived, and an aborted upload then deleted it. The ST sees the folder
+// as its GEMDRIVE drive, so the name is a valid 8.3 name; the digit is
+// the connection's slot.
+_Static_assert(HTTP_SERVER_MAX_CONNECTIONS <= 10,
+               "upload temporary names carry a one-digit slot");
+
+static bool upload_temp_path(const http_conn_t *c, const char *abs_path,
+                             char *out, size_t out_cap) {
+  const char *slash = strrchr(abs_path, '/');
+  int dir_len = (slash != NULL) ? (int)(slash - abs_path) : 0;
+  int n = snprintf(out, out_cap, "%.*s/UPLOAD~%u.TMP", dir_len, abs_path,
+                   (unsigned)(c - g_conns));
+  return n > 0 && (size_t)n < out_cap;
+}
+
+// Replace the target with the finished temporary file. Returns false
+// after writing the error response. The temporary file is removed on
+// failure, unless the target is already gone and it is the only copy.
+static bool upload_replace_target(http_conn_t *c) {
+  static char final_abs[HTTP_FAT_PATH_BUF_BYTES];
+  if (resolve_jail(c->upload_norm, final_abs, sizeof(final_abs)) !=
+      NORM_OK) {
+    f_unlink(c->upload_abs);
+    write_error(c, 500, "Internal Server Error", "internal_error",
+                "Upload target no longer resolves; upload discarded");
+    return false;
+  }
+  FRESULT fr = f_unlink(final_abs);
+  if (fr != FR_OK && fr != FR_NO_FILE) {
+    f_unlink(c->upload_abs);
+    if (fr == FR_DENIED || fr == FR_LOCKED) {
+      write_error(c, 409, "Conflict", "conflict",
+                  "File is open elsewhere or marked read-only; "
+                  "upload discarded");
+    } else {
+      write_fs_error(c, fr, "f_unlink failed; upload discarded");
+    }
+    return false;
+  }
+  fr = f_rename(c->upload_abs, final_abs);
+  if (fr != FR_OK) {
+    write_fs_error(c, fr,
+                   "f_rename failed; upload kept under its temporary name");
+    return false;
+  }
+  return true;
+}
+
 // Send the success response. Closes the FIL cleanly first so
 // conn_close's interrupted-upload cleanup path (which unlinks) does
 // NOT fire on success. If f_close fails we surface a 500 and unlink
@@ -4056,12 +4137,14 @@ static void upload_finish_ok(http_conn_t *c) {
                 "f_close failed; partial upload removed");
     return;
   }
+  if (c->upload_to_temp && !upload_replace_target(c)) return;
   uint32_t size = c->upload_received;
-  char body[200];
+  char body[HTTP_ONE_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"path\":\"%s\",\"size\":%lu}\n",
                    c->upload_norm, (unsigned long)size);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   if (c->upload_was_overwrite) {
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
   } else {
@@ -4172,8 +4255,20 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
     return false;
   }
 
+  // An overwrite goes to the temporary file (see upload_temp_path). A
+  // target that is itself named like it is written in place.
+  const char *write_path = abs_path;
+  static char temp_path[HTTP_FAT_PATH_BUF_BYTES];
+  if (exists) {
+    if (!upload_temp_path(c, abs_path, temp_path, sizeof(temp_path))) {
+      write_path_error(c, NORM_TOO_LONG);
+      return false;
+    }
+    if (strcmp(temp_path, abs_path) != 0) write_path = temp_path;
+  }
+
   // Open for write. FA_CREATE_ALWAYS creates a new file or truncates.
-  fr = f_open(&c->upload_file, abs_path, FA_WRITE | FA_CREATE_ALWAYS);
+  fr = f_open(&c->upload_file, write_path, FA_WRITE | FA_CREATE_ALWAYS);
   if (fr == FR_NO_PATH) {
     write_error(c, 404, "Not Found", "not_found",
                 "Parent folder does not exist");
@@ -4185,16 +4280,17 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
   }
   c->upload_file_open = true;
   c->upload_was_overwrite = exists;
+  c->upload_to_temp = (write_path != abs_path);
   c->upload_received = 0;
   // Stash the canonical path for the response Location header.
   size_t nlen = strlen(norm);
   if (nlen >= sizeof(c->upload_norm)) nlen = sizeof(c->upload_norm) - 1;
   memcpy(c->upload_norm, norm, nlen);
   c->upload_norm[nlen] = '\0';
-  // Stash the absolute on-disk path for cleanup unlink on abort.
-  size_t alen = strlen(abs_path);
+  // Stash the file being written for cleanup unlink on abort.
+  size_t alen = strlen(write_path);
   if (alen >= sizeof(c->upload_abs)) alen = sizeof(c->upload_abs) - 1;
-  memcpy(c->upload_abs, abs_path, alen);
+  memcpy(c->upload_abs, write_path, alen);
   c->upload_abs[alen] = '\0';
 
   // Acquire body-stream lock — released by upload_finish_ok or
@@ -4356,11 +4452,12 @@ static void handle_file_rename(http_conn_t *c,
 
   // No-op rename.
   if (strcmp(src_norm, dst_norm) == 0) {
-    char body[256];
+    char body[HTTP_TWO_PATH_BODY_BYTES];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                      dst_norm);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
     return;
   }
@@ -4391,11 +4488,12 @@ static void handle_file_rename(http_conn_t *c,
     return;
   }
 
-  char body[400];
+  char body[HTTP_TWO_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                    dst_norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   write_response(c, 200, "OK", "application/json", body, (size_t)n);
 }
 
@@ -4726,6 +4824,11 @@ static void write_response_ex(http_conn_t *c, int status, const char *reason,
                               const char *content_type,
                               const char *extra_headers, const char *body,
                               size_t body_len) {
+  // Every body passed here is text built by snprintf, so it ends at its NUL
+  // even when a caller hands over snprintf's would-be length for a body that
+  // did not fit. Never read past it. A NULL body keeps its length: HEAD
+  // answers advertise a body they do not send.
+  if (body != NULL) body_len = strnlen(body, body_len);
   char *out = c->resp;
   size_t cap = sizeof(c->resp);
   int n = snprintf(out, cap,

@@ -18,6 +18,16 @@
  *   seek-cur     Fseek(0, SEEK_CUR) returns the position
  *   seek-set     Fseek(0, SEEK_SET) returns 0, and the next read starts there
  *   seek-mid     Fseek(1000, SEEK_SET), then a read from offset 1000
+ *   err-dsetpath Dsetpath of a missing folder returns EPTHNF (-34)
+ *   err-fclose   Fclose of a handle that is not open returns EIHNDL (-37)
+ *   dotdot-root  ".." at the drive's root stays there: the folder's own
+ *                files are still found (the root of the card is not)
+ *   pat-name     Fsfirst("PAT.*") finds PAT.BIN
+ *   pat-drive    Fsfirst("C:*.BIN") finds the .BIN files
+ *   fsnext-end   the end of a search is ENMFIL (-49)
+ *   ddel-file    Ddelete of a file fails and leaves the file
+ *   fdel-dir     Fdelete of a folder fails; Ddelete removes it
+ *   dfree        Dfree's free bytes fit in a positive 32-bit long
  *
  * Build: ./build.sh (m68k-atari-mint-gcc + libcmini in stcmd's docker).
  */
@@ -32,7 +42,7 @@
 
 static unsigned char buf[BUF_SIZE];
 static int failures;
-static char report[2048];
+static char report[3072];
 static int reportLen;
 
 static unsigned char pat(long i) { return (unsigned char)(i * 7 + 3); }
@@ -168,6 +178,51 @@ int main(void) {
           first_bad(0, 4, 1000));
   }
   Fclose((short)h);
+
+  /* Error codes that reached programs as -1. */
+  r = Dsetpath("\\NOPE");
+  check("err-dsetpath", r == -34, "returned", r);
+  r = Fclose(70);
+  check("err-fclose", r == -37, "returned", r);
+
+  /* ".." at the root of the drive must not reach the card's root. */
+  Dsetpath("\\");
+  r = Dsetpath("..\\..");
+  h = Fopen("PAT.BIN", 0);
+  check("dotdot-root", r == 0 && h >= 0, "Fopen after Dsetpath(..)", h);
+  if (h >= 0) Fclose((short)h);
+  Dsetpath("\\");
+
+  /* Searches. */
+  {
+    static char dta[44];
+    Fsetdta(dta);
+    r = Fsfirst("PAT.*", 0);
+    check("pat-name", r == 0 && dta[30] == 'P', "returned", r);
+    r = Fsfirst("C:*.BIN", 0);
+    check("pat-drive", r == 0, "returned", r);
+    r = Fsfirst("A.BIN", 0);
+    if (r == 0) r = Fsnext();
+    check("fsnext-end", r == -49, "returned", r);
+  }
+
+  /* Ddelete and Fdelete each only remove their own kind. */
+  r = Ddelete("A.BIN");
+  h = Fopen("A.BIN", 0);
+  check("ddel-file", r != 0 && h >= 0, "Ddelete returned", r);
+  if (h >= 0) Fclose((short)h);
+  Dcreate("TDIR");
+  r = Fdelete("TDIR");
+  i = Ddelete("TDIR");
+  check("fdel-dir", r != 0 && i == 0, "Fdelete returned", r);
+
+  /* Free space as TOS multiplies it: a positive 32-bit long. */
+  {
+    _DISKINFO di;
+    r = Dfree(&di, 3);
+    check("dfree", r == 0 && (long)(di.b_free * di.b_clsiz * di.b_secsiz) > 0,
+          "b_free", (long)di.b_free);
+  }
 
   Fdelete("A.BIN");
   Fdelete("B.BIN");

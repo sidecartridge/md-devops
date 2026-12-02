@@ -47,7 +47,9 @@ python3 cli/sidecart.py gemdrive rm SWITCHER.TOS
 - **Jailed root.** All paths are relative to the GEMDRIVE folder
   (`GEMDRIVE_FOLDER` aconfig param, default `/devops`). `..` is
   rejected, NUL bytes are rejected, the API can never read or write
-  outside that root.
+  outside that root. `\` separates folders exactly like `/`, so
+  `GAMES\ARKANOID` is `/GAMES/ARKANOID`, and paths are echoed back
+  with `/`.
 - **FAT 8.3 names only.** Stem ≤ 8 chars, extension ≤ 3 chars,
   ASCII, FAT-illegal chars rejected (`*?/\:<>"|+,;=[]`, leading
   dot, leading/trailing space, multiple dots). Paths are case-folded
@@ -91,6 +93,7 @@ python3 cli/sidecart.py gemdrive rm SWITCHER.TOS
 | `409 Conflict` | Target exists, non-empty folder delete, root delete, file open elsewhere, read-only. |
 | `411 Length Required` | `PUT` without `Content-Length`. |
 | `413 Payload Too Large` | Upload body > 4 MB, or a `rom4` body > 1024 bytes. |
+| `414 URI Too Long` | `uri_too_long`: the URL path or the query string is longer than 191 characters. Nothing is done. |
 | `415 Unsupported Media Type` | Wrong request `Content-Type` on a JSON route. |
 | `416 Range Not Satisfiable` | Range outside file bounds. Carries `Content-Range: bytes */<size>`. |
 | `422 Unprocessable Entity` | Malformed JSON body, missing required field, listing-on-file, rename-into-own-descendant. |
@@ -102,7 +105,7 @@ python3 cli/sidecart.py gemdrive rm SWITCHER.TOS
 
 Clients can switch on `code` reliably. All defined symbols:
 
-`bad_request`, `bad_path`, `bad_query`, `name_too_long`, `not_found`,
+`bad_request`, `bad_path`, `bad_query`, `name_too_long`, `uri_too_long`, `not_found`,
 `is_directory`, `is_file`, `conflict`, `length_required`,
 `payload_too_large`, `range_invalid`, `bad_json`, `unprocessable`,
 `unsupported_media`, `method_not_allowed`, `busy`, `no_sd_card`,
@@ -390,13 +393,19 @@ Body cap: **4 MB** (`HTTP_MAX_UPLOAD_BYTES`). Larger → `413`.
 
 **Errors:** `400 bad_path` / `name_too_long` / `bad_query`,
 `404 not_found` (parent folder missing), `409 conflict` (file
-exists and `overwrite=0`, or the target path is the drive
-root), `409 is_directory` (target path is a directory),
+exists and `overwrite=0`, the target path is the drive
+root, or the existing file is open on the ST or read-only, which is
+found once the body has arrived and discards the upload),
+`409 is_directory` (target path is a directory),
 `411 length_required`, `413 payload_too_large`, `503 busy`.
 
-If the client closes the connection before `Content-Length` bytes
-arrive — or FatFs returns an error mid-write — the partially-written
-file is deleted before the response is sent.
+An overwrite is written to a temporary file in the same folder,
+`UPLOAD~0.TMP` or `UPLOAD~1.TMP`, and replaces the existing file only
+once the whole body is on the card; the ST can see the temporary file
+while the upload runs. If the client closes the connection before
+`Content-Length` bytes arrive — or FatFs returns an error mid-write —
+the partially-written file is deleted before the response is sent, and
+a file being overwritten is left as it was.
 
 **`curl`**:
 ```sh
