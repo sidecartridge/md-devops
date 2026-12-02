@@ -1353,9 +1353,8 @@ gemdrive_trap:
 ; .populate_fsdta — shared tail for Fsfirst/Fsnext
 ;
 ; The caller pushed the DTA address; we copy DTA_SIZE bytes from the
-; shared region into it (or only mark it on a miss), set GEMDOS Dsetdrv to
-; our drive (TOS expects the directory walk to leave the emulated
-; drive current), and rte with the appropriate status.
+; shared region into it (or only mark it on a miss), and rte with the
+; appropriate status. The current drive is left as it was.
 ; ====================================================================
 .populate_fsdta:
 	move.l	(sp)+, a5			; caller DTA addr
@@ -1369,15 +1368,6 @@ gemdrive_trap:
 	move.b	(a4)+, (a5)+
 	dbf	d2, .populate_fsdta_copy
 
-	; Make our drive the current GEMDOS drive on success.
-	reentry_gem_lock
-	move.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
-	move.w	d0, -(sp)
-	move.w	#GEMDOS_Dsetdrv, -(sp)
-	trap	#1
-	addq.l	#4, sp
-	reentry_gem_unlock
-
 	moveq.l	#0, d0
 	return_rte
 
@@ -1390,14 +1380,6 @@ gemdrive_trap:
 	move.l	#DTA_MAGIC, DTA_MAGIC_OFFSET(a5)
 
 	send_sync CMD_DTA_RELEASE_CALL, 4
-
-	reentry_gem_lock
-	move.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
-	move.w	d0, -(sp)
-	move.w	#GEMDOS_Dsetdrv, -(sp)
-	trap	#1
-	addq.l	#4, sp
-	reentry_gem_unlock
 
 	move.l	(sp)+, d0
 	ext.l	d0
