@@ -90,6 +90,14 @@
 #define GEMDRIVE_DTA_F_FOUND_OFFSET 0x10A4     // 4 bytes (0 = found)
 #define GEMDRIVE_DTA_TRANSFER_OFFSET 0x10A8    // 44 bytes (DTA_SIZE)
 #define GEMDRIVE_DTA_TRANSFER_SIZE 44
+// Written into the DTA GEMDRIVE fills, at offset 2 (inside the area TOS uses
+// for the search pattern, where no file name can produce these bytes). It is
+// what tells an Fsnext apart from a TOS search: TOS keeps "directory position |
+// drive" at offset 12, which a TOS search on a drive with our number, at
+// position 0, would leave looking exactly like the drive number GEMDRIVE used
+// to write there.
+#define GEMDRIVE_DTA_MAGIC 0xAA555344u
+#define GEMDRIVE_DTA_MAGIC_OFFSET 2
 
 // Write-side state. All status words are signed GEMDOS error codes
 // (0 = ok, negative = error). FCREATE_HANDLE returns a new file handle

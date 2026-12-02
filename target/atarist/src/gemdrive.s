@@ -119,6 +119,12 @@ GEMDOS_EIO_WRITE	equ -92
 
 ; --- DTA layout ---
 DTA_SIZE		equ 44
+; Written by the RP into every DTA GEMDRIVE fills, at an offset TOS uses for the
+; search pattern: it says the search is ours. The drive number TOS keeps at
+; offset 12 cannot say it, a TOS search on a drive with our number at position 0
+; leaves the same value there.
+DTA_MAGIC		equ $AA555344
+DTA_MAGIC_OFFSET	equ 2
 BUFFER_READ_SIZE	equ 4096
 
 ; --- Shared region addresses (must match rp/src/include/gemdrive.h).
@@ -1313,11 +1319,10 @@ gemdrive_trap:
 	move.l	d0, -(sp)
 	reentry_gem_unlock
 
-	; If the DTA isn't on our drive, bail. The DTA's "drive" byte was
-	; written at offset 12 of the DTA when Fsfirst was called.
+	; If the DTA isn't one of our searches, bail. The RP marks every DTA
+	; it fills.
 	move.l	(sp), a0
-	move.l	12(a0), d0
-	cmp.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
+	cmp.l	#DTA_MAGIC, DTA_MAGIC_OFFSET(a0)	; Is this one of our searches?
 	bne.s	.Fsnext_bypass
 
 	move.l	(sp), d3

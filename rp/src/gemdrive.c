@@ -402,14 +402,23 @@ static void __not_in_flash_func(releaseDtaSlot)(uint32_t dtaAddr) {
 
 // ---------------------------------------------------------------------------
 // DTA writer — fills the GEMDRIVE_DTA_TRANSFER region from a FILINFO.
-// Layout: 0..11 reserved (we put drive number at offset 12), 21=attrib,
-// 22-23=DOS time, 24-25=DOS date, 26-29=size, 30-43=8.3 filename.
+// Layout: 0..11 reserved (the search mark at offset 2, drive number at
+// offset 12), 21=attrib, 22-23=DOS time, 24-25=DOS date, 26-29=size,
+// 30-43=8.3 filename.
 // ---------------------------------------------------------------------------
 
 static void __not_in_flash_func(normalizeShort83)(const char *src, char out[14]);
 
 static void __not_in_flash_func(writeDtaFromFilinfo)(const FILINFO *info) {
-  // Drive number at offset 12 so m68k Fsnext can verify it.
+  // The mark that says the search is ours: the m68k routes Fsnext on it.
+  // Two words, as the size below: the mark is not 4-byte aligned on this
+  // side, and a long store there is a HardFault on the Cortex-M0+.
+  WRITE_WORD(appFreeAddress(),
+             GEMDRIVE_DTA_TRANSFER_OFFSET + GEMDRIVE_DTA_MAGIC_OFFSET,
+             (uint16_t)(GEMDRIVE_DTA_MAGIC >> 16));
+  WRITE_WORD(appFreeAddress(),
+             GEMDRIVE_DTA_TRANSFER_OFFSET + GEMDRIVE_DTA_MAGIC_OFFSET + 2,
+             (uint16_t)(GEMDRIVE_DTA_MAGIC & 0xFFFF));
   WRITE_AND_SWAP_LONGWORD(appFreeAddress(),
                           GEMDRIVE_DTA_TRANSFER_OFFSET + 12,
                           (uint32_t)gemdriveVectors.drive_number);
