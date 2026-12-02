@@ -1809,3 +1809,279 @@ class DroppedConnectionTests(unittest.TestCase):
         self.addCleanup(server.close)
         code, out, err = _run_cli(["--host", server.host, "health"])
         self._assert_clean_network_error(code, out, err)
+
+
+class _EarlyReplyServer:
+    """A server that answers as soon as it has the request headers.
+
+    The device does this for an upload it refuses (409 exists, 503 busy, 404
+    parent, 400, 413): it replies and closes without reading the body, so the
+    client's next send fails with a broken pipe or a reset while the reply is
+    already waiting in its receive buffer. With `reply` None it closes without
+    answering at all.
+    """
+
+    def __init__(self, reply: bytes | None) -> None:
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.host = f"127.0.0.1:{self.sock.getsockname()[1]}"
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _addr = self.sock.accept()
+        except OSError:
+            return
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                head += data
+            if self.reply is not None:
+                conn.sendall(self.reply)
+            else:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.sock.close()
+        self.thread.join(timeout=2)
+
+
+def _json_reply(status: int, reason: str, payload: dict) -> bytes:
+    body = json.dumps(payload).encode("utf-8")
+    return (f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n").encode("ascii") + body
+
+
+class UploadRefusedEarlyTests(unittest.TestCase):
+    """An upload the device refuses before reading the body reports the
+    device's answer, not a network error."""
+
+    # Far more than the loopback socket buffers hold, so the client is still
+    # sending when the server closes.
+    BIG = 8 * 1024 * 1024
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.local = os.path.join(self.tmp.name, "BIG.BIN")
+        with open(self.local, "wb") as f:
+            f.write(b"\x00" * self.BIG)
+
+    def _serve(self, reply: bytes | None) -> _EarlyReplyServer:
+        server = _EarlyReplyServer(reply)
+        self.addCleanup(server.close)
+        return server
+
+    def test_put_409_before_body_is_read(self) -> None:
+        server = self._serve(_json_reply(
+            409, "Conflict",
+            {"ok": False, "code": "conflict", "message": "File exists"}))
+        code, _out, err = _run_cli(
+            ["--host", server.host, "-q", "gemdrive", "put", self.local,
+             "/BIG.BIN"])
+        self.assertEqual(code, sidecart.EXIT_CONFLICT)
+        self.assertIn("conflict", err)
+        self.assertNotIn("cannot reach", err)
+
+    def test_put_503_before_body_is_read(self) -> None:
+        server = self._serve(_json_reply(
+            503, "Service Unavailable",
+            {"ok": False, "code": "busy", "message": "Upload in progress"}))
+        code, _out, err = _run_cli(
+            ["--host", server.host, "-q", "gemdrive", "put", self.local,
+             "/BIG.BIN"])
+        self.assertEqual(code, sidecart.EXIT_BUSY)
+        self.assertIn("busy", err)
+
+    def test_put_without_reply_is_network_error(self) -> None:
+        server = self._serve(None)
+        code, _out, err = _run_cli(
+            ["--host", server.host, "-q", "gemdrive", "put", self.local,
+             "/BIG.BIN"])
+        self.assertEqual(code, sidecart.EXIT_NETWORK)
+        self.assertNotIn("Traceback", err)
+
+    def test_adv_load_409_before_body_is_read(self) -> None:
+        server = self._serve(_json_reply(
+            409, "Conflict",
+            {"ok": False, "code": "wrong_hook",
+             "message": "VBL hook required"}))
+        code, _out, err = _run_cli(
+            ["--host", server.host, "runner", "adv", "load", self.local,
+             "0x78000"])
+        self.assertEqual(code, sidecart.EXIT_CONFLICT)
+        self.assertIn("wrong_hook", err)
+        self.assertNotIn("cannot reach", err)
+
+
+class UnexpectedReplyBodyTests(unittest.TestCase):
+    """A 200 whose body is not JSON is an error; stray bytes in names are not."""
+
+    def setUp(self) -> None:
+        self.server = _FakeServer()
+        self.addCleanup(self.server.close)
+
+    def test_200_with_non_json_body_exits_generic(self) -> None:
+        self.server.state.next_status = 200
+        self.server.state.next_body = b"<html>captive portal</html>"
+        self.server.state.next_headers = {"Content-Type": "text/html"}
+        code, out, err = _run_cli(["--host", self.server.host, "ping"])
+        self.assertEqual(code, sidecart.EXIT_GENERIC)
+        self.assertEqual(out, "")
+        self.assertIn("captive portal", err)
+
+    def test_ls_with_cp437_byte_in_name(self) -> None:
+        # The firmware sends FAT names as raw CP437 bytes, so 0x82 ('é')
+        # arrives as a lone byte that is not valid UTF-8.
+        self.server.state.next_status = 200
+        self.server.state.next_body = (
+            b'{"ok":true,"path":"/","entries":[{"name":"CAF\x82.TXT",'
+            b'"size":12,"is_dir":false,"mtime":null}],"truncated":false}')
+        code, out, err = _run_cli(
+            ["--host", self.server.host, "gemdrive", "ls", "/"])
+        self.assertEqual(code, sidecart.EXIT_OK, err)
+        self.assertIn("CAF", out)
+        self.assertIn(".TXT", out)
+
+
+class GetResumeCompleteTests(unittest.TestCase):
+    """`gemdrive get -r` against a local file that is already whole."""
+
+    def setUp(self) -> None:
+        self.server = _FakeServer()
+        self.addCleanup(self.server.close)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.local = os.path.join(self.tmp.name, "foo.bin")
+
+    def _set_416(self, remote_size: int) -> None:
+        self.server.state.next_status = 416
+        self.server.state.next_body = json.dumps({
+            "ok": False, "code": "range_invalid",
+            "message": "Range outside file bounds"}).encode("utf-8")
+        self.server.state.next_headers = {
+            "Content-Type": "application/json",
+            "Content-Range": f"bytes */{remote_size}"}
+
+    def _write_local(self, size: int) -> None:
+        with open(self.local, "wb") as f:
+            f.write(b"X" * size)
+
+    def test_resume_on_complete_file_is_ok(self) -> None:
+        self._write_local(200)
+        self._set_416(200)
+        code, out, err = _run_cli(
+            ["--host", self.server.host, "gemdrive", "get", "/foo.bin",
+             self.local, "-r"])
+        self.assertEqual(code, sidecart.EXIT_OK, err)
+        self.assertIn("already complete", out)
+        self.assertEqual(
+            self.server.state.last_headers.get("Range"), "bytes=200-")
+        self.assertEqual(os.path.getsize(self.local), 200)
+
+    def test_resume_on_larger_local_file_is_refused(self) -> None:
+        self._write_local(300)
+        self._set_416(200)
+        code, out, err = _run_cli(
+            ["--host", self.server.host, "gemdrive", "get", "/foo.bin",
+             self.local, "-r"])
+        self.assertEqual(code, sidecart.EXIT_BAD_REQUEST)
+        self.assertEqual(out, "")
+        self.assertIn("larger", err)
+        # Nothing is truncated: the local file keeps all of its bytes.
+        self.assertEqual(os.path.getsize(self.local), 300)
+
+
+class _ChunkedTailServer:
+    """Serves /api/v1/debug/log as one short chunk, then holds the stream
+    open until the client has shown it (or a few seconds pass) before
+    sending the terminating chunk."""
+
+    def __init__(self, shown: threading.Event) -> None:
+        self.shown = shown
+        self.shown_before_end = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.host = f"127.0.0.1:{self.sock.getsockname()[1]}"
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _addr = self.sock.accept()
+        except OSError:
+            return
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n"
+                         b"Content-Type: application/octet-stream\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n"
+                         b"5\r\nhello\r\n")
+            self.shown_before_end = self.shown.wait(timeout=3)
+            conn.sendall(b"0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.sock.close()
+        self.thread.join(timeout=5)
+
+
+class _ByteSink:
+    """Stands in for sys.stdout.buffer; flags when `expect` has arrived."""
+
+    def __init__(self, expect: bytes, seen: threading.Event) -> None:
+        self.data = b""
+        self.expect = expect
+        self.seen = seen
+
+    def write(self, data: bytes) -> int:
+        self.data += data
+        if self.expect in self.data:
+            self.seen.set()
+        return len(data)
+
+    def flush(self) -> None:
+        return
+
+
+class DebugTailStreamingTests(unittest.TestCase):
+    """`debug tail` shows bytes as they arrive, not once 256 have piled up."""
+
+    def test_short_chunk_shown_before_stream_ends(self) -> None:
+        shown = threading.Event()
+        server = _ChunkedTailServer(shown)
+        self.addCleanup(server.close)
+        sink = _ByteSink(b"hello", shown)
+        stdout = type("Stdout", (), {"buffer": sink})()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(err):
+            code = sidecart.main(["--host", server.host, "debug", "tail"])
+        server.thread.join(timeout=5)
+        self.assertEqual(code, sidecart.EXIT_OK, err.getvalue())
+        self.assertEqual(sink.data, b"hello")
+        self.assertTrue(server.shown_before_end,
+                        "the chunk was only shown after the stream ended")

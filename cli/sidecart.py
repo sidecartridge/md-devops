@@ -188,13 +188,22 @@ def request_json(method: str, url: str, *, body: bytes | None = None,
         finally:
             exc.close()
         status = exc.code
-    parsed: dict | None = None
-    if raw:
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            parsed = None
-    return status, parsed, raw
+    return status, _parse_json(raw), raw
+
+
+def _parse_json(raw: bytes) -> dict | None:
+    """Parse a reply body; None when it is empty or not JSON.
+
+    Decoded with errors="replace": file names in a listing are raw CP437
+    bytes the firmware does not escape, and one byte >= 0x80 must not make
+    the whole reply unreadable.
+    """
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
 
 
 def render_error(parsed: dict | None, raw: bytes, status: int,
@@ -215,6 +224,18 @@ def render_error(parsed: dict | None, raw: bytes, status: int,
         print(f"error ({status}): {body_preview}", file=stream)
 
 
+def _reply_error(parsed: dict | None, raw: bytes, status: int) -> int:
+    """Render an error reply and return the exit code for it.
+
+    A 2xx only gets here when its body is not the reply the command
+    expects (not JSON, or no "ok": true). That is an unexpected reply, not
+    a success, so it exits EXIT_GENERIC rather than 0.
+    """
+    render_error(parsed, raw, status)
+    code = status_to_exit_code(status)
+    return EXIT_GENERIC if code == EXIT_OK else code
+
+
 def cmd_ping(args: argparse.Namespace) -> int:
     """GET /api/v1/ping → print version + uptime, or JSON with --json."""
     url = base_url(args.host) + "/api/v1/ping"
@@ -225,8 +246,7 @@ def cmd_ping(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         # Re-emit with stable formatting.
@@ -262,8 +282,7 @@ def cmd_health(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -323,8 +342,7 @@ def cmd_volume(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -365,8 +383,7 @@ def _do_mutation(args: argparse.Namespace, method: str, url: str,
     # Successful no-content responses (204 delete) return empty raw.
     success = (200 <= status < 300)
     if not success:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -451,10 +468,33 @@ def cmd_get(args: argparse.Namespace) -> int:
             raw = exc.read() if exc.fp is not None else b""
         finally:
             exc.close()
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            parsed = None
+        if exc.code == 416 and resume_offset > 0:
+            # A Range starting at or past the end of the file is a 416 that
+            # carries the file's size as Content-Range: bytes */<size>.
+            cr = exc.headers.get("Content-Range", "")
+            remote_size = -1
+            if cr.startswith("bytes */"):
+                try:
+                    remote_size = int(cr[len("bytes */"):])
+                except ValueError:
+                    remote_size = -1
+            if remote_size == resume_offset:
+                if args.json:
+                    json.dump({"ok": True, "path": args.remote,
+                               "local": local_path, "size": resume_offset},
+                              sys.stdout, separators=(",", ":"))
+                    sys.stdout.write("\n")
+                elif not args.quiet:
+                    print(f"ok  {local_path} is already complete "
+                          f"({resume_offset} bytes)")
+                return EXIT_OK
+            if 0 <= remote_size < resume_offset:
+                # Left untouched: it may not be a copy of this file at all.
+                print(f"error: {local_path} ({resume_offset} bytes) is larger "
+                      f"than {args.remote} ({remote_size} bytes); "
+                      f"not resuming", file=sys.stderr)
+                return status_to_exit_code(exc.code)
+        parsed = _parse_json(raw)
         render_error(parsed, raw, exc.code)
         return status_to_exit_code(exc.code)
     except urllib.error.URLError as exc:
@@ -551,8 +591,7 @@ def cmd_runner_run(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -586,8 +625,7 @@ def cmd_runner_load(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -618,8 +656,7 @@ def cmd_runner_exec(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -648,8 +685,7 @@ def cmd_runner_unload(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -721,8 +757,7 @@ def cmd_runner_adv_jump(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -771,18 +806,20 @@ def cmd_runner_adv_load(args: argparse.Namespace) -> int:
     query = f"address=0x{addr:X}"
     if cap is not None:
         query += f"&size={cap}"
-    url = base_url(args.host) + "/api/v1/runner/adv/load?" + query
-    headers = {"Content-Type": "application/octet-stream"}
+    path = "/api/v1/runner/adv/load?" + query
+    url = base_url(args.host) + path
+    headers = {"Content-Type": "application/octet-stream",
+               "Accept": "application/json"}
     try:
-        status, parsed, raw = request_json(
-            "POST", url, body=blob, headers=headers)
-    except urllib.error.URLError as exc:
-        print(f"error: cannot reach {url}: {exc.reason}", file=sys.stderr)
+        status, raw = _send_body(args.host, "POST", path, headers,
+                                 len(blob), [blob])
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"error: cannot reach {url}: {exc}", file=sys.stderr)
         return EXIT_NETWORK
+    parsed = _parse_json(raw)
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -825,8 +862,7 @@ def cmd_runner_adv_meminfo(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -849,8 +885,7 @@ def cmd_runner_adv_status(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -899,12 +934,7 @@ def cmd_debug_tail(args: argparse.Namespace) -> int:
             raw = exc.read() if exc.fp is not None else b""
         finally:
             exc.close()
-        parsed: dict | None = None
-        if raw:
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                parsed = None
+        parsed = _parse_json(raw)
         render_error(parsed, raw, exc.code)
         return status_to_exit_code(exc.code)
     except urllib.error.URLError as exc:
@@ -912,13 +942,13 @@ def cmd_debug_tail(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     try:
-        # Read in small chunks so the bytes appear on the workstation
-        # as soon as the device sends them. urlopen + chunked is
-        # streaming-friendly: each .read(N) returns whatever's
-        # available without waiting for N bytes.
+        # read1 returns whatever has arrived (up to N bytes) so the bytes
+        # appear on the workstation as soon as the device sends them.
+        # read(N) on a chunked body waits until N bytes have arrived, so
+        # the tail end of a program's output would never be shown.
         out = sys.stdout.buffer
         while True:
-            chunk = resp.read(256)
+            chunk = resp.read1(256)
             if not chunk:
                 break  # server closed
             out.write(chunk)
@@ -944,8 +974,7 @@ def cmd_debug_status(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -978,8 +1007,7 @@ def cmd_rom4_info(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -1007,8 +1035,7 @@ def cmd_rom4_read(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.output:
         try:
@@ -1080,8 +1107,7 @@ def cmd_rom4_write(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -1101,8 +1127,7 @@ def cmd_runner_meminfo(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -1129,8 +1154,7 @@ def cmd_runner_res(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -1155,8 +1179,7 @@ def cmd_runner_cd(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -1177,8 +1200,7 @@ def cmd_runner_reset(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 202:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -1199,8 +1221,7 @@ def cmd_runner_status(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
@@ -1252,6 +1273,67 @@ def cmd_runner_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _reply_after_send_error(conn: http.client.HTTPConnection,
+                            exc: OSError) -> tuple[int, bytes]:
+    """Read the reply the server sent before it stopped taking the body.
+
+    The device answers an upload it refuses (409 exists, 503 busy, 404
+    parent, 400, 413) as soon as it has the headers and closes without
+    reading the body, so the next send fails with a broken pipe or a reset
+    while the reply is already in the receive buffer. If there is no reply,
+    or it claims success, the send error stands.
+    """
+    try:
+        resp = conn.getresponse()
+        try:
+            raw = resp.read()
+        finally:
+            resp.close()
+    except (OSError, http.client.HTTPException):
+        raise exc from None
+    if 200 <= resp.status < 300:
+        raise exc
+    return resp.status, raw
+
+
+def _send_body(host_arg: str, method: str, path: str,
+               headers: dict[str, str], size: int, chunks,
+               on_sent=None) -> tuple[int, bytes]:
+    """Stream a request body chunk by chunk and return (status, raw).
+
+    http.client rather than urllib: urllib turns a failed send into a
+    URLError and drops the reply the server already sent. Raises OSError or
+    http.client.HTTPException when there is no reply to report.
+    """
+    host, port = _split_host(host_arg)
+    conn = http.client.HTTPConnection(host, port, timeout=REQUEST_TIMEOUT_S)
+    try:
+        conn.putrequest(method, path, skip_host=True,
+                        skip_accept_encoding=True)
+        conn.putheader("Host", f"{host}:{port}")
+        conn.putheader("User-Agent", USER_AGENT)
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+
+        for chunk in chunks:
+            try:
+                conn.send(chunk)
+            except OSError as exc:
+                return _reply_after_send_error(conn, exc)
+            if on_sent is not None:
+                on_sent(len(chunk))
+
+        resp = conn.getresponse()
+        try:
+            return resp.status, resp.read()
+        finally:
+            resp.close()
+    finally:
+        conn.close()
+
+
 def cmd_put(args: argparse.Namespace) -> int:
     """PUT /api/v1/gemdrive/files/<remote>?overwrite=0|1 — stream LOCAL up.
 
@@ -1276,60 +1358,42 @@ def cmd_put(args: argparse.Namespace) -> int:
         path += "?overwrite=1"
 
     host, port = _split_host(args.host)
-
-    raw = b""
-    status = 0
     sent = 0
+
+    def chunks():
+        with open(local, "rb") as f:
+            while True:
+                chunk = f.read(8192)
+                if not chunk:
+                    return
+                yield chunk
+
+    def on_sent(n: int) -> None:
+        nonlocal sent
+        sent += n
+        if not args.quiet:
+            sys.stderr.write(f"\r{_format_progress(sent, size)}")
+            sys.stderr.flush()
+
     try:
-        conn = http.client.HTTPConnection(host, port,
-                                          timeout=REQUEST_TIMEOUT_S)
-        try:
-            conn.putrequest("PUT", path, skip_host=True,
-                            skip_accept_encoding=True)
-            conn.putheader("Host", f"{host}:{port}")
-            conn.putheader("User-Agent", USER_AGENT)
-            conn.putheader("Content-Type", "application/octet-stream")
-            conn.putheader("Content-Length", str(size))
-            conn.endheaders()
-
-            with open(local, "rb") as f:
-                while True:
-                    chunk = f.read(8192)
-                    if not chunk:
-                        break
-                    conn.send(chunk)
-                    sent += len(chunk)
-                    if not args.quiet:
-                        sys.stderr.write(
-                            f"\r{_format_progress(sent, size)}")
-                        sys.stderr.flush()
-            if not args.quiet:
-                sys.stderr.write("\n")
-                sys.stderr.flush()
-
-            resp = conn.getresponse()
-            try:
-                raw = resp.read()
-                status = resp.status
-            finally:
-                resp.close()
-        finally:
-            conn.close()
-    except OSError as exc:
+        status, raw = _send_body(
+            args.host, "PUT", path,
+            {"Content-Type": "application/octet-stream"}, size, chunks(),
+            on_sent)
+    except (OSError, http.client.HTTPException) as exc:
+        if sent and not args.quiet:
+            sys.stderr.write("\n")
         print(f"error: cannot reach {host}:{port}: {exc}", file=sys.stderr)
         return EXIT_NETWORK
+    if not args.quiet:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
 
-    parsed: dict | None = None
-    if raw:
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            parsed = None
+    parsed = _parse_json(raw)
 
     success = (200 <= status < 300)
     if not success:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         if parsed is not None:
@@ -1353,8 +1417,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
         return EXIT_NETWORK
 
     if status != 200 or parsed is None or parsed.get("ok") is not True:
-        render_error(parsed, raw, status)
-        return status_to_exit_code(status)
+        return _reply_error(parsed, raw, status)
 
     if args.json:
         json.dump(parsed, sys.stdout, separators=(",", ":"))
