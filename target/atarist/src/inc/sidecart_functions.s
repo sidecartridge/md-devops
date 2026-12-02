@@ -27,19 +27,23 @@ COMMAND_SYNC_USE_DSKBUF                 equ 0       ; Use different disk buffers
 ; command then gave up early and was sent again - on the Falcon every other
 ; GEMDRIVE Fopen and Fcreate reached the RP twice. Clear it, as TOS's own
 ; clrcache does.
-; The machine is the one HELLO published (the _MCH cookie); before that, and
-; on every other machine, nothing is done. A 68000 has no CACR, and is told by
+; GEMDRIVE calls it after a read into memory too, where code may have just
+; arrived, as TOS's floppy driver clears its caches after every Rwabs read. The
+; machine is the one HELLO published (the _MCH cookie); before that, and on
+; every other machine, nothing is done. A 68000 has no CACR, and is told by
 ; _longframe before any variable is read: in md-drives-emulator the setup menu
 ; read the machine from the wrong place, and a Mega STE ran movec and showed
-; four bombs. Uses d7.
+; four bombs. Keeps every register.
 clear_icache_after_copy:
     tst.w $59e.w                        ; _longframe: 0 on a 68000
     beq.s .clear_icache_done
     cmp.l #COOKIE_JAR_TT, HARDWARE_TYPE_ADDR
     bcs.s .clear_icache_done
+    move.l d7, -(sp)
     dc.w $4e7a, $7002                   ; movec cacr, d7
     or.w #$0008, d7                     ; CI: clear the instruction cache
     dc.w $4e7b, $7002                   ; movec d7, cacr
+    move.l (sp)+, d7
 .clear_icache_done:
     rts
 

@@ -961,7 +961,7 @@ gemdrive_trap:
 	tst.w	d0
 	beq.s	.Fread_core_cmd_ok
 	moveq.l	#GEMDOS_EIO_READ, d0
-	rts
+	bra.s	.Fread_core_done
 
 .Fread_core_cmd_ok:
 	move.l	GEMDRIVE_READ_BYTES, d0
@@ -987,6 +987,7 @@ gemdrive_trap:
 .Fread_core_eof:
 	move.l	d6, d0
 .Fread_core_done:
+	bsr	clear_icache_after_copy		; what was read may be code: a program's load too
 	rts
 
 ; ====================================================================
