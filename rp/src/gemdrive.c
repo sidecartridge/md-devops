@@ -73,6 +73,9 @@ typedef struct {
   char pattern[16];       // pattern with wildcards (UPPER-CASE)
   uint8_t attribs;
   char sdDir[256];        // resolved SD path of the search directory
+  // The basepage of the process that started this search, so that a search
+  // abandoned half way is released when that process ends, as its files are.
+  uint32_t owner;
 } GemDtaSlot;
 static GemDtaSlot dtaTable[GEMDRIVE_MAX_DTAS];
 static uint32_t dtaLruCounter;
@@ -649,24 +652,13 @@ static uint8_t __not_in_flash_func(attribsStToFat)(uint8_t stAttribs);
 
 static void __not_in_flash_func(handleFsetdtaCall)(uint16_t *payload) {
   uint32_t dtaAddr = TPROTO_GET_PAYLOAD_PARAM32(payload);
-  // Match md-drives-emulator's insertDTA: if a slot for this address
-  // already exists, leave its iterator state alone — Fsetdta is just
-  // "register this DTA address", and the desktop calls it before AND
-  // after Fsfirst, so wiping the existing slot would invalidate the
-  // FatFs DIR mid-iteration (Fsnext would see fr=9, FR_INVALID_OBJECT).
-  if (findDtaSlot(dtaAddr) != NULL) {
-    return;
-  }
-  for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
-    if (!dtaTable[i].inUse) {
-      memset(&dtaTable[i], 0, sizeof(dtaTable[i]));
-      dtaTable[i].inUse = true;
-      dtaTable[i].dtaAddr = dtaAddr;
-      return;
-    }
-  }
-  DPRINTF("GEMDRIVE Fsetdta: table full (addr=0x%08lX)\n",
-          (unsigned long)dtaAddr);
+  // Just note where the caller wants its results. The table holds
+  // searches, and Fsfirst is what starts one: it releases whatever is at
+  // this address and takes a fresh slot. Taking a slot here instead left one
+  // behind for every address that never began a search at all, each pushing
+  // a live search towards eviction.
+  DPRINTF("GEMDRIVE Fsetdta: 0x%08lX\n", (unsigned long)dtaAddr);
+  (void)dtaAddr;
 }
 
 static void __not_in_flash_func(handleDtaExistCall)(uint16_t *payload) {
@@ -1216,6 +1208,16 @@ static void __not_in_flash_func(handlePtermCall)(uint16_t *payload) {
     }
   }
   unforceHandles(0, basepage);
+  // A search the process walked to its end is already gone; one it
+  // abandoned is not, and it holds an open directory. It ends with its
+  // process, as the files do.
+  for (int i = 0; i < GEMDRIVE_MAX_DTAS; i++) {
+    if (dtaTable[i].inUse && dtaTable[i].owner == basepage) {
+      DPRINTF("GEMDRIVE Pterm: ending search at 0x%08lX left by 0x%08lX\n",
+              (unsigned long)dtaTable[i].dtaAddr, (unsigned long)basepage);
+      releaseDtaSlot(dtaTable[i].dtaAddr);
+    }
+  }
 }
 
 // Fforce(std, handle): make a standard handle an alias of a GEMDRIVE file
@@ -1482,9 +1484,12 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   // + 1 NEXT32 advances `payload` to the start of the pattern buffer.
   uint32_t dtaAddr = TPROTO_GET_PAYLOAD_PARAM32(payload);
   uint32_t attribs = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
-  uint32_t patternAddr = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
+  // d5 used to carry the ST address of the file specification, which only
+  // ever reached a trace: the string itself comes in the buffer. It says
+  // who is searching instead, so the search can be released when that
+  // process ends.
+  uint32_t searchOwner = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
-  (void)patternAddr;
 
   char atariSpec[192] = {0};
   readPayloadAtariPath(payload, atariSpec, sizeof(atariSpec));
@@ -1512,6 +1517,7 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   }
   strncpy(slot->pattern, pattern, sizeof(slot->pattern) - 1);
   slot->attribs = (uint8_t)attribs;
+  slot->owner = searchOwner;
   strncpy(slot->sdDir, sdDir, sizeof(slot->sdDir) - 1);
 
   // f_findfirst stores the pattern as a POINTER in slot->dir.pat (it
