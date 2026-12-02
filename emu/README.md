@@ -48,13 +48,18 @@ derives from the cartridge window or the flash is kept in `uintptr_t` in the fir
 ```sh
 tools/dev/emu_check.py                                    # ST, STE and Mega STE, about 40 s
 tools/dev/emu_check.py --machine ste --run target/atarist/test/gemdos-io/dist/GDTEST.TOS
-tools/dev/emu_check.py --mode g --reset warm              # [G] to the desktop, then a reset
+tools/dev/emu_check.py --mode g --run GDTEST.TOS          # [G]: GEM, DEVOPS.ACC, the Runner from it
+tools/dev/emu_check.py --mode g --menu-keys n             # [N] then [G]: the GEMDRIVE Runner off
+tools/dev/emu_check.py --mode g --auto PROG.TOS           # a program in GEMDRIVE's C:\AUTO
+tools/dev/emu_check.py --run QUESTION.TOS@42 --reset cold # expect exit 42, then a cold reset
 ```
 
 For each machine it makes a card and a flash in `tools/dev/logs/emu/<time>-<machine>/`, turns
 Wi-Fi on in the Booster's settings, boots, and checks that GEMDRIVE's folder is ready, the HTTP API
-answers, the countdown starts the Runner (or `[G]` installs GEMDRIVE), each `--run` program exits
-with 0 through `sidecart.py runner run`, and `--reset` boots the firmware again. It keeps
+answers, the countdown starts the Runner (or `[G]` installs GEMDRIVE and GEM loads `DEVOPS.ACC`,
+the GEMDRIVE Runner's accessory), each `--run` program exits with 0 (or `PROG@N`'s N) through
+`sidecart.py runner run`, `--auto` programs run from `C:\AUTO`, and `--reset` boots the firmware
+again. It keeps
 `run.log` (Hatari and the firmware's `DPRINTF`), `screen.png`, the debug channel in `debug.txt` and
 the card in `sd/`. A PASS only says the milestones were reached: look at `screen.png` for what a
 program showed.

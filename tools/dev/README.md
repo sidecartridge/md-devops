@@ -155,8 +155,9 @@ tools/dev/mdfw.sh run --no-user-config         # EmuMD's mdfw with this project'
 python3 tools/dev/md_settings.py FLASH --global -o OUT WIFI_MODE=1   # settings in a flash file
 ```
 
-`emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), the Runner,
-programs run through `sidecart.py`, and resets, and keeps each run's log, screenshot, debug
+`emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), the Runner
+(after the countdown, or from `DEVOPS.ACC` with `--mode g`), programs run through `sidecart.py`
+(`--run PROG[@N]`), `C:\AUTO` (`--auto`), keys on the menu (`--menu-keys n`) and resets, and keeps each run's log, screenshot, debug
 channel and card in `tools/dev/logs/emu/`. Like `smoke.py`, it tests the app itself, so it is the
 one other tool here that uses the app's HTTP API. Use it first for logic and the ST side; the
 device stays the sign-off.
