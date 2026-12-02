@@ -64,3 +64,9 @@ docs/epics/
 cli/__pycache__/
 tools/dev/logs/
 tools/dev/builds/
+
+# EmuMD: the emulated microSD card, the TOS images linked from elsewhere, and
+# what tools/dev/mdfw.sh generates from rp/src/sdcard.c
+emu/sd/
+emu/tos/
+emu/fw_sdcard_logic.c

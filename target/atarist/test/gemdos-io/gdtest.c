@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ *
+ * GDTEST.TOS: GEMDOS file reads and seeks on the GEMDRIVE drive.
+ *
+ * Run it from the GEMDRIVE folder through the Runner. It writes its own
+ * files in the current folder, checks what GEMDOS gives back, deletes them,
+ * and exits with the number of failed checks, which the Runner reports
+ * (sidecart.py runner status: "exit=N"). Each check prints one line on the
+ * screen and on the debug channel ($FBFF00 + byte), and the whole report is
+ * also left in GDTEST.LOG in the same folder, written last, so it survives
+ * a crash on the way out:
+ *
+ *   odd-read     a 1-byte read returns the file's byte, not a byte left over
+ *                from an earlier read
+ *   odd-length   a file of odd length read whole ends with its own last byte
+ *   read-4130    Fread of 4130 bytes returns 4130 and writes no byte past them
+ *   seek-end     Fseek(0, SEEK_END) returns the file's size
+ *   seek-cur     Fseek(0, SEEK_CUR) returns the position
+ *   seek-set     Fseek(0, SEEK_SET) returns 0, and the next read starts there
+ *   seek-mid     Fseek(1000, SEEK_SET), then a read from offset 1000
+ *
+ * Build: ./build.sh (m68k-atari-mint-gcc + libcmini in stcmd's docker).
+ */
+
+#include <mint/osbind.h>
+
+#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define PAT_SIZE 20000L
+#define ODD_SIZE 4097L
+#define BUF_SIZE 8192
+#define GUARD 0xAA
+
+static unsigned char buf[BUF_SIZE];
+static int failures;
+static char report[2048];
+static int reportLen;
+
+static unsigned char pat(long i) { return (unsigned char)(i * 7 + 3); }
+
+static void out(const char *s) {
+  const char *p;
+  for (p = s; *p && reportLen < (int)sizeof(report); p++) report[reportLen++] = *p;
+  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*p);
+  for (p = s; *p; p++) {
+    if (*p == '\n') (void)Cconout('\r');
+    (void)Cconout(*p);
+  }
+}
+
+static void outnum(long n) {
+  char s[12];
+  int i = sizeof(s) - 1;
+  int neg = n < 0;
+  unsigned long u = neg ? (unsigned long)-n : (unsigned long)n;
+  s[i] = '\0';
+  do {
+    s[--i] = (char)('0' + u % 10);
+    u /= 10;
+  } while (u && i > 1);
+  if (neg) s[--i] = '-';
+  out(&s[i]);
+}
+
+static void check(const char *name, int ok, const char *what, long got) {
+  out(ok ? "PASS " : "FAIL ");
+  out(name);
+  if (!ok) {
+    out("  ");
+    out(what);
+    out(" ");
+    outnum(got);
+    failures++;
+  }
+  out("\n");
+}
+
+/* A file of len bytes of the pattern, its first byte replaced by first
+ * (when first >= 0), written in chunks of at most BUF_SIZE. */
+static int make_file(const char *name, long len, int first) {
+  long h = Fcreate(name, 0);
+  long done = 0;
+  if (h < 0) return 0;
+  while (done < len) {
+    long n = len - done > BUF_SIZE ? BUF_SIZE : len - done;
+    long i;
+    for (i = 0; i < n; i++) buf[i] = pat(done + i);
+    if (done == 0 && first >= 0) buf[0] = (unsigned char)first;
+    if (Fwrite((short)h, n, buf) != n) break;
+    done += n;
+  }
+  Fclose((short)h);
+  return done == len;
+}
+
+/* The index of the first byte of buf[from, to) that is not the pattern at
+ * offset base + i, or -1. */
+static long first_bad(long from, long to, long base) {
+  long i;
+  for (i = from; i < to; i++)
+    if (buf[i] != pat(base + i)) return i;
+  return -1;
+}
+
+int main(void) {
+  long h, r, i;
+
+  out("GDTEST: GEMDOS reads and seeks on GEMDRIVE\n");
+  if (!make_file("A.BIN", 16, 0x76) || !make_file("B.BIN", 16, 0x1E) ||
+      !make_file("PAT.BIN", PAT_SIZE, -1) || !make_file("ODD.BIN", ODD_SIZE, -1)) {
+    out("FAIL cannot write the test files\n");
+    return 99;
+  }
+
+  /* odd-read: B.BIN's first byte must not come back for A.BIN. */
+  h = Fopen("B.BIN", 0);
+  Fread((short)h, 2, buf);
+  Fclose((short)h);
+  h = Fopen("A.BIN", 0);
+  r = Fread((short)h, 1, buf);
+  Fclose((short)h);
+  check("odd-read", r == 1 && buf[0] == 0x76, "byte", buf[0]);
+
+  /* odd-length: ODD.BIN read whole. */
+  h = Fopen("ODD.BIN", 0);
+  r = Fread((short)h, ODD_SIZE, buf);
+  Fclose((short)h);
+  check("odd-length", r == ODD_SIZE && first_bad(0, ODD_SIZE, 0) < 0,
+        r == ODD_SIZE ? "bad byte at" : "returned",
+        r == ODD_SIZE ? first_bad(0, ODD_SIZE, 0) : r);
+
+  /* read-4130: count and guard bytes. */
+  for (i = 0; i < BUF_SIZE; i++) buf[i] = GUARD;
+  h = Fopen("PAT.BIN", 0);
+  r = Fread((short)h, 4130, buf);
+  Fclose((short)h);
+  {
+    long over = 0;
+    for (i = 4130; i < BUF_SIZE; i++) over += buf[i] != GUARD;
+    if (r != 4130)
+      check("read-4130", 0, "returned", r);
+    else if (first_bad(0, 4130, 0) >= 0)
+      check("read-4130", 0, "bad byte at", first_bad(0, 4130, 0));
+    else
+      check("read-4130", over == 0, "guard bytes overwritten", over);
+  }
+
+  /* The seeks, after a 24-byte read as an asset loader does. */
+  h = Fopen("PAT.BIN", 0);
+  Fread((short)h, 24, buf);
+  r = Fseek(0, (short)h, 2);
+  check("seek-end", r == PAT_SIZE, "returned", r);
+  r = Fseek(0, (short)h, 1);
+  check("seek-cur", r == PAT_SIZE, "returned", r);
+  r = Fseek(0, (short)h, 0);
+  if (r != 0) {
+    check("seek-set", 0, "returned", r);
+  } else {
+    Fread((short)h, 16, buf);
+    check("seek-set", first_bad(0, 16, 0) < 0, "read from offset",
+          buf[0] == pat(24) ? 24 : -1);
+  }
+  r = Fseek(1000, (short)h, 0);
+  if (r != 1000) {
+    check("seek-mid", 0, "returned", r);
+  } else {
+    Fread((short)h, 4, buf);
+    check("seek-mid", first_bad(0, 4, 1000) < 0, "bad byte at",
+          first_bad(0, 4, 1000));
+  }
+  Fclose((short)h);
+
+  Fdelete("A.BIN");
+  Fdelete("B.BIN");
+  Fdelete("PAT.BIN");
+  Fdelete("ODD.BIN");
+  out("GDTEST: ");
+  outnum(failures);
+  out(" failed\n");
+  h = Fcreate("GDTEST.LOG", 0);
+  if (h >= 0) {
+    Fwrite((short)h, reportLen, report);
+    Fclose((short)h);
+  }
+  return failures;
+}
