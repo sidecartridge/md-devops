@@ -211,6 +211,8 @@ static void __not_in_flash_func(normalizeEmulatedPath)(char *path,
   snprintf(path, size, "%s", count == 0 ? "/" : result);
 }
 
+static void findGemdos83Name(const char *atariPath, char *out, size_t outSize);
+
 static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, char *out,
                                  size_t outSize) {
   const char *folder =
@@ -254,6 +256,55 @@ static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, cha
     read++;
   }
   *write = '\0';
+
+  findGemdos83Name(atariPath, out, outSize);
+}
+
+// GEMDOS reads each part of a name as 8.3 - 8 characters before the dot, 3
+// after it - and drops the rest: a program can ask for "dmalogo.imgg" and get
+// DMALOGO.IMG (PP's Gamex Lemmings does). Cut `name` that way, in place, and
+// say whether anything was dropped.
+static bool cutGemdos83(char *name) {
+  bool cut = false;
+  int room = 8;  // what is left of this part's name, then of its extension
+  char *out = name;
+  for (const char *in = name; *in; in++) {
+    if (*in == '\\' || *in == '/') {
+      room = 8;
+    } else if (*in == '.') {
+      room = 3;
+    } else if (room == 0) {
+      cut = true;
+      continue;
+    } else {
+      room--;
+    }
+    *out++ = *in;
+  }
+  *out = '\0';
+  return cut;
+}
+
+// A name only TOS's 8.3 reading finds: when the name as it came is not on
+// the card and its 8.3 form is, use that, as GEMDOS would. Only the
+// program's part is cut, never the card's folder or the current path, and
+// only when one of its parts is longer than 8.3, so a name that is on the
+// card as it came - a long name included - opens as before, with no extra
+// card access. In flash and never inlined, as unforceHandles; the second
+// getLocalFullPathname has nothing left to cut.
+static __noinline void findGemdos83Name(const char *atariPath, char *out,
+                                        size_t outSize) {
+  char cutAtari[256];
+  snprintf(cutAtari, sizeof(cutAtari), "%s", atariPath);
+  char *name =
+      (cutAtari[0] != '\0' && cutAtari[1] == ':') ? cutAtari + 2 : cutAtari;
+  if (!cutGemdos83(name)) return;
+  char cutPath[GEMDRIVE_DEFAULT_PATH_LEN + 64];
+  getLocalFullPathname(cutAtari, cutPath, sizeof(cutPath));
+  if (f_stat(out, NULL) != FR_OK && f_stat(cutPath, NULL) == FR_OK) {
+    DPRINTF("GEMDRIVE: not on the card: %s. As 8.3: %s\n", out, cutPath);
+    snprintf(out, outSize, "%s", cutPath);
+  }
 }
 
 // ---------------------------------------------------------------------------
