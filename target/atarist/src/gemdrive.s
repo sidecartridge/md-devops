@@ -1338,7 +1338,7 @@ gemdrive_trap:
 ; .populate_fsdta — shared tail for Fsfirst/Fsnext
 ;
 ; The caller pushed the DTA address; we copy DTA_SIZE bytes from the
-; shared region into it (or zero it on a miss), set GEMDOS Dsetdrv to
+; shared region into it (or only mark it on a miss), set GEMDOS Dsetdrv to
 ; our drive (TOS expects the directory walk to leave the emulated
 ; drive current), and rte with the appropriate status.
 ; ====================================================================
@@ -1369,10 +1369,10 @@ gemdrive_trap:
 .populate_fsdta_empty:
 	move.l	d0, -(sp)
 	move.l	a5, d3
-	moveq.l	#DTA_SIZE-1, d2
-.populate_fsdta_zero:
-	clr.b	(a5)+
-	dbf	d2, .populate_fsdta_zero
+	; The search is over. Leave the caller's DTA alone and only mark it as ours,
+	; so a repeated Fsnext is answered here with "no more files": zeroing it took
+	; the DND pointer TOS 1.00 and 1.02 keep at offset 16 with it.
+	move.l	#DTA_MAGIC, DTA_MAGIC_OFFSET(a5)
 
 	send_sync CMD_DTA_RELEASE_CALL, 4
 
