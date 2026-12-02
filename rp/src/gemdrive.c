@@ -422,6 +422,23 @@ static void __not_in_flash_func(clearDtaFound)(uint16_t errorCode) {
 // Handlers
 // ---------------------------------------------------------------------------
 
+// GEMDOS code for a FatFs failure, when the failure is about resources rather
+// than the file: running out of lock entries or of heap says nothing about
+// whether the file or path exists, and reporting "file not found" or "access
+// denied" for it made the desktop show an empty folder or claim the disk was
+// full. Anything else gets the caller's own code.
+static int16_t __not_in_flash_func(gemdosResourceError)(FRESULT fr,
+                                                        int16_t otherwise) {
+  switch (fr) {
+    case FR_TOO_MANY_OPEN_FILES:
+      return -35;  // ENHNDL
+    case FR_NOT_ENOUGH_CORE:
+      return -39;  // ENSMEM
+    default:
+      return otherwise;
+  }
+}
+
 static void __not_in_flash_func(publishDriveAndReentry)(uint8_t driveNumber, char driveLetter) {
   uintptr_t base = sharedBaseAddress();
   SET_SHARED_VAR(GEMDRIVE_SVAR_DRIVE_NUMBER, driveNumber, base,
@@ -695,10 +712,11 @@ static void __not_in_flash_func(handleDcreateCall)(uint16_t *payload) {
   getLocalFullPathname(atari, sdPath, sizeof(sdPath));
   FRESULT res = f_mkdir(sdPath);
   sdcard_noteResult(res);
-  uint16_t status = (res == FR_OK)                ? 0
-                    : (res == FR_NOT_ENOUGH_CORE) ? (uint16_t)-39   // ENSMEM
-                    : (res == FR_NO_PATH)         ? (uint16_t)-34   // EPTHNF
-                                                  : (uint16_t)-36;  // EACCDN
+  uint16_t status =
+      (res == FR_OK)
+          ? 0
+          : (uint16_t)gemdosResourceError(
+                res, (res == FR_NO_PATH) ? -34 : -36);  // EPTHNF : EACCDN
   DPRINTF("GEMDRIVE Dcreate: '%s' -> fr=%d\n", sdPath, (int)res);
   writeAppFreeWord(GEMDRIVE_DCREATE_STATUS_OFFSET, status);
 }
@@ -759,8 +777,7 @@ static void __not_in_flash_func(handleFcreateCall)(uint16_t *payload) {
   if (res != FR_OK) {
     DPRINTF("GEMDRIVE Fcreate: '%s' -> fr=%d\n", sdPath, (int)res);
     releaseFileSlot(slotIdx);
-    uint16_t err = (res == FR_TOO_MANY_OPEN_FILES) ? (uint16_t)-35   // ENHNDL
-                                                   : (uint16_t)-34;  // EPTHNF
+    uint16_t err = (uint16_t)gemdosResourceError(res, -34);  // EPTHNF
     writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, err);
     return;
   }
@@ -1120,8 +1137,7 @@ static void __not_in_flash_func(handleFopenCall)(uint16_t *payload) {
     releaseFileSlot(slotIdx);
     // FatFs's lock table is shared with the HTTP server; a full one is out of
     // handles, not a missing file.
-    uint32_t err = (res == FR_TOO_MANY_OPEN_FILES) ? (uint32_t)-35   // ENHNDL
-                                                   : (uint32_t)-33;  // EFILNF
+    uint32_t err = (uint32_t)(int32_t)gemdosResourceError(res, -33);  // EFILNF
     writeAppFreeLong(GEMDRIVE_FOPEN_HANDLE_OFFSET, err);
     return;
   }
@@ -1452,10 +1468,9 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
     releaseDtaSlot(dtaAddr);
     // Match md-drives-emulator: EPTHNF (-34) when path doesn't exist,
     // EFILNF (-33) when path exists but no entries match. A full lock table
-    // is neither -- it is out of handles.
-    uint16_t err = (res == FR_TOO_MANY_OPEN_FILES) ? 0xFFDD  // ENHNDL (-35)
-                   : (res == FR_NO_PATH)           ? 0xFFDE
-                                                   : 0xFFDF;
+    // or heap is neither -- it is out of handles or memory.
+    uint16_t err = (uint16_t)gemdosResourceError(
+        res, (res == FR_NO_PATH) ? -34 : -33);  // EPTHNF : EFILNF
     clearDtaFound(err);
     return;
   }
@@ -1481,7 +1496,10 @@ static void __not_in_flash_func(handleFsnextCall)(uint16_t *payload) {
   if (res != FR_OK || info.fname[0] == '\0') {
     DPRINTF("GEMDRIVE Fsnext: '%s' -> end (fr=%d)\n", slot->sdDir, (int)res);
     releaseDtaSlot(dtaAddr);
-    clearDtaFound(0xFFCF);  // GEMDOS_ENMFIL (-49), as TOS ends a search
+    // A FatFs failure is not the end of the listing: report the resource
+    // error rather than cutting the listing short silently. The end itself
+    // is GEMDOS_ENMFIL (-49), as TOS ends a search.
+    clearDtaFound((uint16_t)gemdosResourceError(res, -49));
     return;
   }
   DPRINTF("GEMDRIVE Fsnext: '%s' -> %s\n", slot->sdDir, info.fname);
