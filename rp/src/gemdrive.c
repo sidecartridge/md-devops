@@ -1140,8 +1140,11 @@ static void __not_in_flash_func(handleReadBuffCall)(uint16_t *payload) {
     writeAppFreeLong(GEMDRIVE_READ_BYTES_OFFSET, (uint32_t)-93);  // EIO_READ
     return;
   }
-  // m68k reads byte-pairs in BE order.
-  CHANGE_ENDIANESS_BLOCK16(dst, bytesRead & ~1u);
+  // m68k reads byte-pairs in BE order. Round up, not down: on an odd count the
+  // ST's last byte is the first half of the final pair, so that pair must be
+  // swapped too or the ST gets the stale byte f_read() did not write.
+  // GEMDRIVE_READ_BUFFER_SIZE is even, so dst[bytesRead] stays in the window.
+  CHANGE_ENDIANESS_BLOCK16(dst, (bytesRead + 1) & ~1u);
   writeAppFreeLong(GEMDRIVE_READ_BYTES_OFFSET, (uint32_t)bytesRead);
 }
 
