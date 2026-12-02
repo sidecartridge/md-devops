@@ -65,3 +65,13 @@ void usbcdc_getStats(uint32_t *dropped, bool *attached) {
 #include "mdfw.h"
 
 uint32_t commemul_getOverruns(void) { return mdfw_rom3_dropped(); }
+
+/* FatFs's f_utime(), for GEMDRIVE's Fdatime. EmuMD's card is a folder of this
+ * computer's files and keeps no FAT dates, so setting one changes nothing. */
+#include "ff.h"
+
+FRESULT f_utime(const TCHAR *path, const FILINFO *fno) {
+  (void)path;
+  (void)fno;
+  return FR_OK;
+}

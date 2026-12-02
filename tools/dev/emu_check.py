@@ -10,9 +10,11 @@ reachable from this computer and checks, in order:
   gemdrive   the firmware has its GEMDRIVE folder ready
   http       the HTTP API answers GET /api/v1/ping
   runner     the boot countdown has started the Runner on the ST
-             (--mode g instead presses [G] on the menu: GEMDRIVE installs and
-             TOS goes on to the desktop)
+             (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
+             goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
+             Runner's accessory, and --run programs go through it)
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
+             (PROG@N: with exit N)
   reset      (with --reset warm|cold) the ST is reset and boots into the
              firmware again
 
@@ -55,6 +57,10 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
 FIRST_PORT = 8080
+# ST keyboard scancodes of the letters, for keys on the setup menu.
+SCANCODES = dict(zip("qwertyuiop", range(0x10, 0x1A)))
+SCANCODES.update(zip("asdfghjkl", range(0x1E, 0x27)))
+SCANCODES.update(zip("zxcvbnm", range(0x2C, 0x33)))
 
 
 class Run:
@@ -148,8 +154,15 @@ class Run:
             return self.record("seed", False, "no flash written")
         self.flash.write_bytes(md_settings.set_values(
             self.flash.read_bytes(), {"WIFI_MODE": "1"}, md_settings.GLOBAL))
-        for prog in self.args.run or []:
+        for prog, _ in self.programs():
             shutil.copy(prog, self.sd / "devops" / Path(prog).name)
+        for prog in self.args.auto or []:
+            (self.sd / "devops" / "AUTO").mkdir(exist_ok=True)
+            # TOS runs only *.PRG from the AUTO folder.
+            shutil.copy(prog, self.sd / "devops" / "AUTO" / (Path(prog).stem + ".PRG"))
+        if "n" in (self.args.menu_keys or ""):
+            # An accessory from an earlier boot, for [N] to remove.
+            shutil.copy(ROOT / "target/atarist/dist/DEVOPS.ACC", self.sd / "devops")
 
         self.proc = self.mdfw_run(
             10 ** 6, self.log,
@@ -188,11 +201,30 @@ class Run:
             # The menu is up once the app loop runs; [G] before the countdown.
             ok = self.wait_log("Start the app loop here", 60)
             if ok:
+                for key in self.args.menu_keys or "":
+                    self.hatari(f"hatari-event keypress 0x{SCANCODES[key]:02x}")
+                    time.sleep(1)
                 self.hatari("hatari-event keypress 0x22")  # G
                 ok = self.wait_log("GEMDRIVE SAVE_VECTORS", 60)
-                time.sleep(8)  # TOS on to the desktop, for the screenshot
-                ok = ok and "Runner: HELLO" not in self.log.read_text(errors="replace")
-            self.record("gemdrive mode", ok)
+            if self.record("gemdrive mode", ok):
+                if "n" in (self.args.menu_keys or ""):
+                    # [N] turned the GEMDRIVE Runner off: its accessory is
+                    # removed from the card and never starts.
+                    time.sleep(10)
+                    gone = not (self.sd / "devops" / "DEVOPS.ACC").exists()
+                    quiet = "accessory HELLO" not in self.log.read_text(errors="replace")
+                    self.record("runner off", gone and quiet,
+                                "" if gone else "DEVOPS.ACC still on the card")
+                    return self.reset()
+                # The GEMDRIVE Runner (on by default) answers from DEVOPS.ACC
+                # once GEM has loaded it.
+                for prog in self.args.auto or []:
+                    name = Path(prog).stem.upper() + ".PRG"
+                    self.record(f"auto {name}", self.wait_log(
+                        f"/devops/AUTO/{name}' (mode=0)", 60))
+                if self.record("accessory", self.wait_log(
+                        "Runner: accessory HELLO", 120)):
+                    self.run_programs()
             return self.reset()
         if not self.record("runner", self.wait_log("Runner: HELLO", 120)):
             return
@@ -211,13 +243,13 @@ class Run:
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
         try:
-            for count, prog in enumerate(self.args.run or [], start=1):
+            for count, (prog, code) in enumerate(self.programs(), start=1):
                 name = Path(prog).name
                 rc, out = self.cli("runner", "run", name)
                 ok = rc == 0 and self.wait_log("Runner: EXECUTE done", 120, count)
                 if ok:
                     rc, out = self.cli("runner", "status")
-                    ok = f"/{name} (exit=0)".upper() in out.upper()
+                    ok = f"/{name} (exit={code})".upper() in out.upper()
                 elif self.halted():
                     out = "the ST halted (double bus error): see run.log"
                 self.record(f"run {name}", ok, out.splitlines()[-1] if out else "")
@@ -228,6 +260,14 @@ class Run:
             reader.terminate()
             reader.wait()
 
+    def programs(self):
+        """(path, expected exit code) of each --run PROG[@N]."""
+        out = []
+        for arg in self.args.run or []:
+            path, _, code = arg.partition("@")
+            out.append((path, int(code) if code else 0))
+        return out
+
     @property
     def passed(self):
         return bool(self.results) and all(ok for _, ok, _ in self.results)
@@ -237,10 +277,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--machine", choices=list(MACHINES) + ["all"], default="all")
     ap.add_argument("--run", action="append", metavar="PROG",
-                    help="a .TOS/.PRG to run through the Runner (repeatable)")
+                    help="a .TOS/.PRG to run through the Runner, PROG@N to "
+                    "expect exit code N (repeatable)")
     ap.add_argument("--mode", choices=["u", "g"], default="u",
                     help="u: let the countdown start the Runner (default); "
                     "g: press [G] on the menu")
+    ap.add_argument("--auto", action="append", metavar="PROG",
+                    help="with --mode g, a program for the card's AUTO folder "
+                    "(copied as .PRG), which TOS runs from GEMDRIVE's C: "
+                    "(repeatable)")
+    ap.add_argument("--menu-keys", metavar="LETTERS",
+                    help="with --mode g, keys to press on the menu before [G] "
+                    "(n: the GEMDRIVE Runner off)")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
