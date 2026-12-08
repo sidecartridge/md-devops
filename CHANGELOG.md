@@ -159,6 +159,10 @@ this one.
   relocation address, `_memtop` and the Runner's hook vector — only took
   effect from the next boot, so choosing `D:` and pressing `[G]` still
   gave GEMDRIVE `C:`. `[G]` and `[U]` now use what the menu shows.
+- **Keys reached programs with Shift and Caps Lock attached.** The setup
+  screen asked TOS for the shift keys' state with every key and left it
+  that way, so a game that checks for a key, such as Return, missed it with
+  Caps Lock on. TOS's own setting is put back on the way out of the menu.
 
 ### The Runner
 

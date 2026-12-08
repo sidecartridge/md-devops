@@ -150,6 +150,11 @@ _dskbufp                equ $4c6                            ; Address of the dis
 
 
 ; Macros
+; The console setting as start_rom_code found it, off the stack.
+restore_conterm		macro
+					move.b (sp)+, _conterm.w
+					endm
+
 ; XBIOS Vsync wait
 vsync_wait          macro
 					move.w #37,-(sp)
@@ -293,7 +298,12 @@ start_rom_code:
 ; We assume the screen memory address is in D0 after the get_screen_base call
 	move.l d0, a6				; Save the screen memory address in A6
 
-; Enable bconin to return shift key status
+; Enable bconin to return shift key status. The setting as TOS left it goes on
+; the stack and back before TOS boots on or the Runner starts
+; (restore_conterm): with the bit set, Bconin and GEMDOS's character input put
+; the shift keys' state in bits 24-31 of every key, which games that compare
+; the scancode's word do not expect.
+	move.b _conterm.w, -(sp)
 	or.b #%1000, _conterm.w
 
 ; Get the resolution of the screen
@@ -384,6 +394,7 @@ start_rom_code:
 
 boot_gem:
 	; If we get here, continue loading GEM
+	restore_conterm
     rts
 
 ; Dispatcher invoked on CMD_START from the sentinel poll in
@@ -395,6 +406,7 @@ boot_gem:
 ; The diagnostic prints the GEMDRIVE banner; install_entry was
 ; already run by gemdrive_install, so we route to +4 and not +0.
 rom_function:
+	restore_conterm		; the drivers and the programs see TOS's setting
     jsr gemdrive_install
     jmp GEMDRIVE_BLOB+4
 
@@ -406,6 +418,7 @@ rom_function:
 ; the protected 16 KB region (above the relocated GEMDRIVE blob)
 ; via runner.s' relocation harness, and never returns.
 runner_function:
+	restore_conterm
     jsr gemdrive_install
     jmp RUNNER_BLOB
 
@@ -418,6 +431,7 @@ runner_function:
 ; it), and returns instead of entering its poll loop. The GEMDRIVE banner
 ; at +4 then returns to TOS, as on the [G] path.
 tsr_function:
+	restore_conterm
     jsr gemdrive_install
     jsr RUNNER_BLOB
     jmp GEMDRIVE_BLOB+4
