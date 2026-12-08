@@ -85,6 +85,9 @@ AUTO folder instead.
   GEMDRIVE's work there overwrote TOS's own variables. GEMDRIVE now does
   its work on a stack of its own, and a call it passes on to TOS reaches
   it with every register as the program left it.
+- **A call the Atari sent again**, because the cartridge's answer came
+  late, was carried out a second time while the program had already moved
+  on. The copy now gets the first answer and is not run again.
 
 ### GEMDRIVE stays inside its folder, and answers as TOS does
 
@@ -97,7 +100,13 @@ AUTO folder instead.
   handle that is not open and failing to delete a file all answered -1
   instead of the real GEMDOS code, so programs could not tell why.
 - **Searches end with ENMFIL (-49)**, as with TOS, and `NAME.*` and
-  `C:*.BIN` patterns find their files.
+  `C:*.BIN` patterns find their files. `NAME.*` also finds a file called
+  just `NAME`, as TOS's does.
+- **`Frename` on the GEMDRIVE drive could be passed to TOS**, and a rename
+  on another drive taken by GEMDRIVE, depending on what the program had
+  left in a register. It now goes by the name being renamed.
+- **`Dgetpath` for the current drive** gave GEMDRIVE's folder even when
+  another drive was current. It now answers only for GEMDRIVE's own drive.
 - **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
   `Ddelete("FILE.TXT")` deleted the file.
 - **Free space on a large card** showed as its size modulo 4 GB (a 32 GB

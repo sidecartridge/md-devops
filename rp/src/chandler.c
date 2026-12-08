@@ -18,6 +18,25 @@
 static TransmissionProtocol pendingProtocol;
 static bool protocolPending = false;
 
+// The last command run and the answer it got. A send that timed out on the ST
+// is sent again with the same token, since the seed only moves when the RP
+// answers; by then the RP may have run the first copy, and the ST taken that
+// answer and gone on. Running the second copy as well raced the ST. A command
+// identical to the last one run, token included, is answered again instead.
+// Only what tells two commands apart is kept, not a 2 KB copy of the frame:
+// the token repeats only on a resend, and the checksum covers the payload.
+static struct {
+  uint16_t command_id;
+  uint16_t payload_size;
+  uint16_t final_checksum;
+  uint32_t token;
+} lastRun;
+static bool lastRunValid = false;
+static uint64_t lastRunAnswer = 0;
+// A command queued over SWD (debug builds) carries whatever token was typed:
+// two the same in a row are two commands.
+static bool pendingInjected = false;
+
 // Diagnostics for the ST's synchronous handshake, read over SWD by symbol so
 // a release build can be measured. chandlerDropped counts
 // commands thrown away because another was still pending; chandlerRepeated
@@ -67,6 +86,17 @@ static inline void __not_in_flash_func(chandler_clear_pending_protocol)(void) {
   pendingProtocol.bytes_read = 0;
   pendingProtocol.final_checksum = 0;
   protocolPending = false;
+  pendingInjected = false;
+}
+
+static inline bool __not_in_flash_func(chandler_pending_is_last_run)(void) {
+  if (!lastRunValid || pendingInjected) {
+    return false;
+  }
+  return (lastRun.command_id == pendingProtocol.command_id) &&
+         (lastRun.payload_size == pendingProtocol.payload_size) &&
+         (lastRun.final_checksum == pendingProtocol.final_checksum) &&
+         (lastRun.token == TPROTO_GET_RANDOM_TOKEN(pendingProtocol.payload));
 }
 
 static inline bool __not_in_flash_func(chandler_protocol_matches_pending)(
@@ -108,6 +138,7 @@ void __not_in_flash_func(chandler_init)() {
   *((volatile uint32_t *)(shared_base + CHANDLER_RESERVED_OFFSET)) = 0;
 
   chandler_clear_pending_protocol();
+  lastRunValid = false;
 }
 
 /**
@@ -184,6 +215,7 @@ bool chandler_injectProtocol(uint16_t commandId, const uint16_t *payload,
   memset(pendingProtocol.payload, 0, sizeof(pendingProtocol.payload));
   memcpy(pendingProtocol.payload, payload, (size + 1u) & ~1u);
   protocolPending = true;
+  pendingInjected = true;
   DPRINTF("Injected command %04x (%u bytes)\n", commandId, size);
   return true;
 }
@@ -273,6 +305,26 @@ void __not_in_flash_func(chandler_loop)() {
     return;
   }
 
+  if (chandler_pending_is_last_run()) {
+    DPRINTF("Command %04x sent again (token %08lX): answered, not run\n",
+            commandId, (unsigned long)randomToken);
+    chandlerRepeated++;
+    chandlerFrameInFlight = false;
+    chandlerAnsweredAtUs = (uint32_t)time_us_32();
+    chandlerAwaitingFirstSample = true;
+    TPROTO_SET_RANDOM_TOKEN64(memoryRandomTokenAddress, lastRunAnswer);
+    chandler_clear_pending_protocol();
+    return;
+  }
+  // As it came, before a handler can change it.
+  lastRunValid = false;
+  if (!pendingInjected) {
+    lastRun.command_id = pendingProtocol.command_id;
+    lastRun.payload_size = pendingProtocol.payload_size;
+    lastRun.final_checksum = pendingProtocol.final_checksum;
+    lastRun.token = randomToken;
+  }
+
   // Jump the random token
   TPROTO_NEXT32_PAYLOAD_PTR(payloadPtr);
 
@@ -294,9 +346,9 @@ void __not_in_flash_func(chandler_loop)() {
   chandlerLastToken = randomToken;
 
   incrementalCmdCount++;
-  TPROTO_SET_RANDOM_TOKEN64(
-      memoryRandomTokenAddress,
-      (((uint64_t)incrementalCmdCount) << 32) | randomToken);
+  lastRunAnswer = (((uint64_t)incrementalCmdCount) << 32) | randomToken;
+  TPROTO_SET_RANDOM_TOKEN64(memoryRandomTokenAddress, lastRunAnswer);
+  lastRunValid = !pendingInjected;
 
   chandler_clear_pending_protocol();
 }

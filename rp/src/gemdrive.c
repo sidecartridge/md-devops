@@ -72,6 +72,10 @@ typedef struct {
   DIR dir;                // FatFs iterator (only valid if hasDir)
   char pattern[16];       // pattern with wildcards (UPPER-CASE)
   uint8_t attribs;
+  // "NAME.*" is searched as "NAME*" (FatFs needs the dot that a file called
+  // NAME does not have); a match whose name part is not this long, NAMEX.TXT,
+  // is not GEMDOS's and is skipped. 0: every match is.
+  uint8_t stemLen;
   char sdDir[256];        // resolved SD path of the search directory
   // The basepage of the process that started this search, so that a search
   // abandoned half way is released when that process ends, as its files are.
@@ -1385,7 +1389,9 @@ static void __not_in_flash_func(handleReadBuffCall)(uint16_t *payload) {
   writeAppFreeLong(GEMDRIVE_READ_BYTES_OFFSET, (uint32_t)bytesRead);
 }
 
-static void __not_in_flash_func(splitDirAndPattern)(const char *atariSpec, char *outDir,
+// Returns the length of NAME when the pattern was "NAME.*" and is now "NAME*",
+// for nameBeyondStem(); 0 otherwise.
+static size_t __not_in_flash_func(splitDirAndPattern)(const char *atariSpec, char *outDir,
                                size_t outDirSize, char *outPattern,
                                size_t outPatSize) {
   // A drive letter alone ("C:*.PRG") means that drive's current folder:
@@ -1427,6 +1433,28 @@ static void __not_in_flash_func(splitDirAndPattern)(const char *atariSpec, char 
       outPattern[patLen - 2] == '.' && outPattern[patLen - 3] == '*') {
     outPattern[patLen - 2] = '\0';
   }
+
+  // GEMDOS matches "NAME.*" to a file called NAME as well as to NAME.TXT;
+  // FatFs needs the dot. Search for "NAME*" and let nameBeyondStem() drop
+  // NAMEX.TXT, which GEMDOS does not match.
+  patLen = strlen(outPattern);
+  if (patLen >= 3 && outPattern[patLen - 1] == '*' &&
+      outPattern[patLen - 2] == '.' &&
+      memchr(outPattern, '*', patLen - 2) == NULL) {
+    outPattern[patLen - 2] = '*';
+    outPattern[patLen - 1] = '\0';
+    return patLen - 2;
+  }
+  return 0;
+}
+
+// Whether a match of a "NAME*" search has a name part other than NAME's
+// length, so is not a match of the "NAME.*" GEMDOS was asked for.
+static bool __not_in_flash_func(nameBeyondStem)(uint8_t stemLen,
+                                                const FILINFO *fno) {
+  if (stemLen == 0) return false;
+  const char *name = fno->altname[0] ? fno->altname : fno->fname;
+  return strcspn(name, ".") != stemLen;
 }
 
 // Skip noise that desktops shouldn't see and that md-drives-emulator
@@ -1467,10 +1495,12 @@ static bool __not_in_flash_func(entryMatchesAttribs)(const FILINFO *info, uint8_
 
 // Skip dot-prefixed entries AND entries that don't match the caller's
 // attribs mask. Mirrors the source's combined while-loop.
-static FRESULT __not_in_flash_func(advancePastFiltered)(DIR *dir, FILINFO *info, uint8_t attribs) {
+static FRESULT __not_in_flash_func(advancePastFiltered)(DIR *dir, FILINFO *info, uint8_t attribs,
+                                                        uint8_t stemLen) {
   FRESULT res = FR_OK;
   while (res == FR_OK && info->fname[0] &&
-         (isHiddenEntry(info) || !entryMatchesAttribs(info, attribs))) {
+         (isHiddenEntry(info) || !entryMatchesAttribs(info, attribs) ||
+          nameBeyondStem(stemLen, info))) {
     res = f_findnext(dir, info);
   }
   return res;
@@ -1553,8 +1583,8 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
 
   char atariDir[192] = {0};
   char pattern[16] = {0};
-  splitDirAndPattern(atariSpec, atariDir, sizeof(atariDir), pattern,
-                     sizeof(pattern));
+  size_t stemLen = splitDirAndPattern(atariSpec, atariDir, sizeof(atariDir),
+                                      pattern, sizeof(pattern));
 
   char sdDir[256] = {0};
   getLocalFullPathname(atariDir[0] ? atariDir : "", sdDir, sizeof(sdDir));
@@ -1572,6 +1602,7 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   }
   strncpy(slot->pattern, pattern, sizeof(slot->pattern) - 1);
   slot->attribs = (uint8_t)attribs;
+  slot->stemLen = (uint8_t)stemLen;
   slot->owner = searchOwner;
   strncpy(slot->sdDir, sdDir, sizeof(slot->sdDir) - 1);
 
@@ -1587,7 +1618,7 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
     slot->hasDir = true;
   }
   if (res == FR_OK && info.fname[0]) {
-    res = advancePastFiltered(&slot->dir, &info, slot->attribs);
+    res = advancePastFiltered(&slot->dir, &info, slot->attribs, slot->stemLen);
   }
   if (res != FR_OK || info.fname[0] == '\0') {
     DPRINTF("GEMDRIVE Fsfirst: '%s' '%s' -> no match (fr=%d)\n", sdDir,
@@ -1618,7 +1649,7 @@ static void __not_in_flash_func(handleFsnextCall)(uint16_t *payload) {
   FRESULT res = f_findnext(&slot->dir, &info);
   sdcard_noteResult(res);
   if (res == FR_OK && info.fname[0]) {
-    res = advancePastFiltered(&slot->dir, &info, slot->attribs);
+    res = advancePastFiltered(&slot->dir, &info, slot->attribs, slot->stemLen);
   }
   if (res != FR_OK || info.fname[0] == '\0') {
     DPRINTF("GEMDRIVE Fsnext: '%s' -> end (fr=%d)\n", slot->sdDir, (int)res);

@@ -653,11 +653,14 @@ gemdrive_trap:
 	move.l	8(a0), a4			; caller buffer
 	move.w	12(a0), d3			; drive number
 	tst.w	d3
-	beq.s	.Dgetpath_current
+	bne.s	.Dgetpath_drive_given
+	detect_emulated_drive			; drive 0: ours only when the current drive is
+	bra.s	.Dgetpath_emulated		; the emulated one
+.Dgetpath_drive_given:
 	subq.l	#1, d3
 	cmp.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d3
 	bne	.exec_old_handler
-.Dgetpath_current:
+.Dgetpath_emulated:
 	send_sync CMD_DGETPATH_CALL, 2
 	move.w	#GEMDRIVE_DEFAULT_PATH_LEN-1, d0
 	lea	GEMDRIVE_DEFAULT_PATH, a5
@@ -751,6 +754,7 @@ gemdrive_trap:
 .Frename:
 	move.l	10(a0), a5
 	move.l	14(a0), a6
+	move.l	a5, a4				; the source name decides the drive, not the caller's a4
 
 	detect_emulated_drive_letter
 
