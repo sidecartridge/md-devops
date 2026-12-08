@@ -233,18 +233,11 @@ reentry_gem_unlock	macro
 		endm
 
 ; If the current GEMDOS drive is not the emulated one, branch to
-; .exec_old_handler. Calls Dgetdrv internally with reentry locked.
-; Clobbers d0 and a0-a3: it sends commands, and send_sync saves d1-d7 only.
+; .exec_old_handler. The check itself is current_drive_is_emulated, a
+; subroutine rather than inline: expanded at every call taking a name, it
+; filled the GEMDRIVE section. Clobbers d0 and a0-a3.
 detect_emulated_drive	macro
-		reentry_gem_lock
-		move.w	#GEMDOS_Dgetdrv, -(sp)
-		trap	#1
-		addq.l	#2, sp
-		move.l	d0, -(sp)
-		reentry_gem_unlock
-		move.l	(sp)+, d0
-		and.l	#$FFFF, d0
-		cmp.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
+		bsr	current_drive_is_emulated
 		bne	.exec_old_handler
 		endm
 
@@ -864,7 +857,8 @@ gemdrive_trap:
 .Dsetpath:
 	move.l	8(a0), a4
 
-	detect_emulated_drive
+	detect_emulated_drive_letter		; a path naming a drive sets that drive's path: by its
+						; letter, else the current drive's
 
 	send_write_sync CMD_DSETPATH_CALL, 256
 
@@ -1480,6 +1474,21 @@ gemdrive_trap:
 	move.l	(sp)+, d0
 	ext.l	d0
 	return_rte
+
+; Z set when the current GEMDOS drive is the emulated one (detect_emulated_drive).
+; Calls Dgetdrv with reentry locked. Clobbers d0 and a0-a3: it sends commands,
+; and send_sync saves d1-d7 only.
+current_drive_is_emulated:
+	reentry_gem_lock
+	move.w	#GEMDOS_Dgetdrv, -(sp)
+	trap	#1
+	addq.l	#2, sp
+	move.l	d0, -(sp)
+	reentry_gem_unlock
+	move.l	(sp)+, d0
+	and.l	#$FFFF, d0
+	cmp.l	(SHARED_VARIABLES+(SHARED_VAR_DRIVE_NUMBER*4)), d0
+	rts
 
 ; Pull in the shared protocol functions LOCAL to gemdrive.o so the
 ; entire request path lives inside the relocated blob and runs from

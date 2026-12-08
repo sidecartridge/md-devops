@@ -107,6 +107,11 @@ AUTO folder instead.
   left in a register. It now goes by the name being renamed.
 - **`Dgetpath` for the current drive** gave GEMDRIVE's folder even when
   another drive was current. It now answers only for GEMDRIVE's own drive.
+- **`Dsetpath` with a drive letter** sets that drive's folder. With
+  GEMDRIVE's drive current, `Dsetpath("A:\FOO")` changed GEMDRIVE's folder
+  instead of A:'s, and a folder on GEMDRIVE's drive set from another drive
+  never reached it. This is what TOS 4 and EmuTOS do; TOS 1.04 to 2.06
+  themselves look the folder up on the current drive whatever the letter.
 - **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
   `Ddelete("FILE.TXT")` deleted the file.
 - **Free space on a large card** showed as its size modulo 4 GB (a 32 GB
