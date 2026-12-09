@@ -1039,6 +1039,16 @@ curl http://sidecart.local/api/v1/runner/adv
 `hook_vector` is one of `"vbl"`, `"etv_timer"`, or `"unknown"`
 (the m68k didn't report — old firmware or no HELLO yet).
 
+`adv/meminfo`, `adv/jump` and `adv/load` wait while GEMDRIVE is inside a
+call: a command sent in the middle of one damaged the file the program
+was reading or writing. The hook serves them at the first interrupt that
+does not land in GEMDRIVE, which is the next one in almost every case.
+A single GEMDOS call that lasts longer than the 1 s deadline, such as
+one `Fread` or `Fwrite` of a large file or the loading of a large
+program, makes them answer `504 gateway_timeout`: send the command
+again. A program stuck inside a GEMDRIVE call answers only
+`runner reset`, which never waits.
+
 **`sidecart`**:
 ```sh
 python3 cli/sidecart.py runner adv status

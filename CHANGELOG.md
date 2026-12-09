@@ -181,7 +181,9 @@ this one.
 - **A Runner command sent while a program read or wrote files could damage
   the file**: `runner adv meminfo` or `runner adv load` in the middle of a
   write left the file a block short, and a read could return the wrong
-  block. Those commands now wait until GEMDRIVE has finished its call.
+  block. Those commands now wait until GEMDRIVE has finished its call; if
+  one call lasts over a second (a very large single read or write) they
+  answer `504`, and can be sent again.
 - **`runner meminfo`** gave the address of TOS's ROM header as the running
   program's basepage. It now reports the real one.
 - **A `load` or `unload` that timed out** was still carried out later, when
