@@ -1552,6 +1552,158 @@ class RunnerAdvLoadTests(unittest.TestCase):
         self.assertIn("wrong_hook", err)
 
 
+class Rom4Tests(unittest.TestCase):
+    """`sidecart rom4 info|read|write`."""
+
+    def setUp(self) -> None:
+        self.server = _FakeServer()
+        self.addCleanup(self.server.close)
+
+    def _set_json(self, status: int, payload: dict) -> None:
+        self.server.state.next_status = status
+        self.server.state.next_body = json.dumps(payload).encode("utf-8")
+        self.server.state.next_headers = {"Content-Type": "application/json"}
+
+    def test_info(self) -> None:
+        self._set_json(200, {"ok": True, "address": 0xFA8B00, "size": 1024,
+                             "magic": 0x524F4D34})
+        code, out, _err = _run_cli(["--host", self.server.host, "rom4", "info"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(self.server.state.last_method, "GET")
+        self.assertEqual(self.server.state.last_path, "/api/v1/rom4")
+        self.assertIn("$FA8B00", out)
+        self.assertIn("1024 bytes", out)
+        self.assertIn("'ROM4'", out)
+
+    def test_read_dump(self) -> None:
+        self.server.state.next_status = 200
+        self.server.state.next_body = b"HELLO" + bytes(27)
+        self.server.state.next_headers = {
+            "Content-Type": "application/octet-stream"}
+        code, out, _err = _run_cli(["--host", self.server.host, "rom4", "read"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(self.server.state.last_path, "/api/v1/rom4/data")
+        self.assertIn("0000  48 45 4C 4C 4F", out)
+        self.assertIn("HELLO", out)
+        self.assertIn("0010  ", out)
+
+    def test_read_to_file(self) -> None:
+        self.server.state.next_status = 200
+        self.server.state.next_body = bytes(range(16))
+        self.server.state.next_headers = {
+            "Content-Type": "application/octet-stream"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rom4.bin")
+            code, out, _err = _run_cli(
+                ["--host", self.server.host, "rom4", "read", "-o", path])
+            self.assertEqual(code, sidecart.EXIT_OK)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), bytes(range(16)))
+        self.assertIn("16 bytes", out)
+
+    def test_write_hex(self) -> None:
+        self._set_json(200, {"ok": True, "writes": 1})
+        code, out, _err = _run_cli(
+            ["--host", self.server.host, "rom4", "write", "0x18", "01", "0A0B"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(self.server.state.last_method, "PUT")
+        self.assertEqual(self.server.state.last_path, "/api/v1/rom4?offset=24")
+        self.assertEqual(self.server.state.last_body, b"\x01\x0a\x0b")
+        self.assertIn("3 bytes at offset 24", out)
+
+    def test_write_file(self) -> None:
+        self._set_json(200, {"ok": True, "writes": 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "data.bin")
+            with open(path, "wb") as f:
+                f.write(b"ABCD")
+            code, _out, _err = _run_cli(
+                ["--host", self.server.host, "rom4", "write", "0", "-f", path])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(self.server.state.last_body, b"ABCD")
+
+    def test_write_needs_data(self) -> None:
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "rom4", "write", "0"])
+        self.assertEqual(code, sidecart.EXIT_USAGE)
+        self.assertIn("HEX bytes or -f FILE", err)
+        self.assertIsNone(self.server.state.last_method)
+
+    def test_write_bad_hex(self) -> None:
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "rom4", "write", "0", "0G"])
+        self.assertEqual(code, sidecart.EXIT_USAGE)
+        self.assertIn("pairs of hex digits", err)
+        self.assertIsNone(self.server.state.last_method)
+
+    def test_write_out_of_range(self) -> None:
+        self._set_json(400, {"ok": False, "code": "out_of_range",
+                             "message": "offset + body length is past the "
+                                        "end of the area"})
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "rom4", "write", "1023", "01", "02"])
+        self.assertEqual(code, sidecart.EXIT_BAD_REQUEST)
+        self.assertIn("out_of_range", err)
+
+
+class RunnerAccessoryTests(unittest.TestCase):
+    """The GEMDRIVE Runner's answers: DEVOPS.ACC serves the foreground
+    commands once GEM has started it."""
+
+    def setUp(self) -> None:
+        self.server = _FakeServer()
+        self.addCleanup(self.server.close)
+
+    def _set_json(self, status: int, payload: dict) -> None:
+        self.server.state.next_status = status
+        self.server.state.next_body = json.dumps(payload).encode("utf-8")
+        self.server.state.next_headers = {"Content-Type": "application/json"}
+
+    def _status(self, accessory: bool) -> str:
+        self._set_json(200, {
+            "ok": True, "active": True, "busy": False, "cwd": "",
+            "tsr": True, "accessory": accessory,
+            "last_command": None, "last_path": None, "last_exit_code": None,
+            "last_started_at_ms": None, "last_finished_at_ms": None,
+        })
+        code, out, _err = _run_cli(
+            ["--host", self.server.host, "runner", "status"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        return out
+
+    def test_status_accessory_loaded(self) -> None:
+        self.assertIn("GEMDRIVE Runner (DEVOPS.ACC loaded)", self._status(True))
+
+    def test_status_accessory_not_loaded(self) -> None:
+        self.assertIn("DEVOPS.ACC not loaded yet", self._status(False))
+
+    def test_run_before_the_accessory(self) -> None:
+        self._set_json(409, {"ok": False, "code": "accessory_not_loaded",
+                             "message": "GEMDRIVE Runner: DEVOPS.ACC has not "
+                                        "reported in yet"})
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "runner", "run", "GAME.TOS"])
+        self.assertEqual(code, sidecart.EXIT_CONFLICT)
+        self.assertIn("accessory_not_loaded", err)
+
+    def test_res_under_gem(self) -> None:
+        self._set_json(409, {"ok": False, "code": "unsupported_in_tsr",
+                             "message": "GEMDRIVE Runner: changing resolution "
+                                        "under GEM is not supported"})
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "runner", "res", "low"])
+        self.assertEqual(code, sidecart.EXIT_CONFLICT)
+        self.assertIn("unsupported_in_tsr", err)
+
+    def test_restarting_after_reset(self) -> None:
+        self._set_json(503, {"ok": False, "code": "busy",
+                             "message": "Runner is restarting after a reset"})
+        code, _out, err = _run_cli(
+            ["--host", self.server.host, "runner", "run", "GAME.TOS"])
+        self.assertEqual(code, sidecart.EXIT_BUSY)
+        self.assertIn("restarting", err)
+
+
 class DebugStatusTests(unittest.TestCase):
     """`sidecart debug status`."""
 
