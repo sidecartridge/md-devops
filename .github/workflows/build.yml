@@ -31,7 +31,7 @@ jobs:
     - name: Install what the host build needs
       run: |
           sudo DEBIAN_FRONTEND=noninteractive apt update
-          sudo DEBIAN_FRONTEND=noninteractive apt install -y build-essential pkg-config libslirp-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt install -y build-essential pkg-config libslirp-dev libglib2.0-dev
 
     - name: The CLI's unit tests
       run: python3 -m unittest cli/test_sidecart.py
