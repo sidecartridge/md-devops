@@ -1796,6 +1796,40 @@ void cmdGemdriveDrive(const char *arg) {
   menu();
 }
 
+// An ST address typed in the menu for the relocation or _memtop: hex (0x...)
+// or decimal, spaces around it allowed, and nothing else. 0 means "auto".
+// The value has to be even (the 68000 takes an address error on an odd one),
+// at or above $800 (below is the system's), and with `span` bytes above it
+// inside the ST's RAM: phystop once the ST has reported it, 16 MB until then.
+// Returns NULL when it is good, or what is wrong with it.
+static const char *parseStAddress(const char *input, uint32_t span,
+                                  uint32_t *out) {
+  while (*input == ' ' || *input == '\t') input++;
+  if (input[0] == '\0' || strcasecmp(input, "auto") == 0) {
+    *out = 0;
+    return NULL;
+  }
+  bool hex = input[0] == '0' && (input[1] == 'x' || input[1] == 'X');
+  if (!isxdigit((unsigned char)input[hex ? 2 : 0])) return "not a number";
+  char *end = NULL;
+  unsigned long value = strtoul(input, &end, hex ? 16 : 10);
+  while (*end == ' ' || *end == '\t') end++;
+  if (*end != '\0') return "not a number";
+  if (value == 0) {
+    *out = 0;
+    return NULL;
+  }
+  if (value & 1u) return "odd";
+  if (value < 0x800u) return "below $800";
+  uint32_t top = 0x1000000u;  // 24-bit, until the ST reports its RAM
+  uint32_t phystop = 0;
+  bool mismatch = false;
+  if (gemdrive_getPhystop(&phystop, &mismatch) && phystop != 0) top = phystop;
+  if (value > top || span > top - value) return "past the end of RAM";
+  *out = (uint32_t)value;
+  return NULL;
+}
+
 // Reloc-address picker. Same single-key → data-input pattern as drive.
 // Accepts hex (0x...) or decimal. 0 / "auto" / empty restores the default.
 void cmdGemdriveRelocAddr(const char *arg) {
@@ -1809,21 +1843,15 @@ void cmdGemdriveRelocAddr(const char *arg) {
     return;
   }
   term_setCommandLevel(TERM_COMMAND_LEVEL_SINGLE_KEY);
-  const char *input = (arg != NULL) ? arg : "";
-  // Trim leading spaces.
-  while (*input == ' ' || *input == '\t') input++;
-  long value = 0;
-  if ((input[0] == '\0') || (strcasecmp(input, "auto") == 0)) {
-    value = 0;
-  } else {
-    char *end = NULL;
-    int base =
-        (input[0] == '0' && (input[1] == 'x' || input[1] == 'X')) ? 16 : 10;
-    value = strtol(input, &end, base);
-    if ((end == input) || (value < 0)) {
-      term_printString("Invalid address. Press SPACE to continue...\n");
-      return;
-    }
+  uint32_t value = 0;
+  // GEMDRIVE and the Runner take the 16 KB from the relocation address up.
+  const char *why =
+      parseStAddress((arg != NULL) ? arg : "", GEMDRIVE_DEFAULT_OFFSET_BYTES, &value);
+  if (why != NULL) {
+    term_printString("Invalid address (");
+    term_printString(why);
+    term_printString("). Press SPACE to continue...\n");
+    return;
   }
   settings_put_integer(aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR,
                        (int)value);
@@ -1844,20 +1872,13 @@ void cmdGemdriveMemtop(const char *arg) {
     return;
   }
   term_setCommandLevel(TERM_COMMAND_LEVEL_SINGLE_KEY);
-  const char *input = (arg != NULL) ? arg : "";
-  while (*input == ' ' || *input == '\t') input++;
-  long value = 0;
-  if ((input[0] == '\0') || (strcasecmp(input, "auto") == 0)) {
-    value = 0;
-  } else {
-    char *end = NULL;
-    int base =
-        (input[0] == '0' && (input[1] == 'x' || input[1] == 'X')) ? 16 : 10;
-    value = strtol(input, &end, base);
-    if ((end == input) || (value < 0)) {
-      term_printString("Invalid memtop. Press SPACE to continue...\n");
-      return;
-    }
+  uint32_t value = 0;
+  const char *why = parseStAddress((arg != NULL) ? arg : "", 0, &value);
+  if (why != NULL) {
+    term_printString("Invalid memtop (");
+    term_printString(why);
+    term_printString("). Press SPACE to continue...\n");
+    return;
   }
   settings_put_integer(aconfig_getContext(), ACONFIG_PARAM_DEVOPS_MEMTOP,
                        (int)value);
@@ -2310,6 +2331,8 @@ void emul_start() {
     // Pump pending debug bytes out the USB CDC interface.
     // Cheap when no host is attached or the debugcap ring is empty.
     usbcdc_drain();
+    // And to the `debug tail` clients, every 50 ms.
+    http_server_driveStreams();
 
     // Foreground SELECT-button poll. Edge-debounces in 30 ms windows
     // only at press / release transitions; while the button is held or

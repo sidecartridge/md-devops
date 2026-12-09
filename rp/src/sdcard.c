@@ -240,9 +240,17 @@ uint32_t sdcard_getRemountRecoveries(void) { return remountRecoveries; }
 // The only honest question is a real one: read a sector off the card. Sector 0
 // is always there, the read bypasses FatFs's cache, and a card that has been
 // pulled cannot answer it.
+//
+// One failed read is not enough: a single glitch on the bus remounted the
+// card, which invalidated every file and folder GEMDRIVE and the HTTP server
+// had open, under a program that had done nothing wrong. The card is gone
+// after SDCARD_PRESENCE_FAILURES failed reads in a row, one poll apart; a
+// pulled card is still noticed within a few seconds.
 static absolute_time_t nextPresenceCheckAt;
 static bool presenceCheckStarted = false;
 static uint8_t presenceBuf[512];
+static uint8_t presenceFailures = 0;
+#define SDCARD_PRESENCE_FAILURES 2u
 
 static void sdcard_pollPresence(void) {
   absolute_time_t now = get_absolute_time();
@@ -258,9 +266,16 @@ static void sdcard_pollPresence(void) {
 
   DRESULT dres = disk_read(0, presenceBuf, 0, 1);
   if (dres == RES_OK) {
+    presenceFailures = 0;
     return;
   }
-  DPRINTF("SD card: sector read failed (%d) -- card gone\n", (int)dres);
+  if (++presenceFailures < SDCARD_PRESENCE_FAILURES) {
+    DPRINTF("SD card: sector read failed (%d), checking again\n", (int)dres);
+    return;
+  }
+  DPRINTF("SD card: sector read failed (%d) %u times -- card gone\n",
+          (int)dres, (unsigned)presenceFailures);
+  presenceFailures = 0;
   sdMounted = false;
   mountedFsPtr = NULL;
   remountScheduled = true;
@@ -271,9 +286,16 @@ void sdcard_noteResult(FRESULT fres) {
   if (!sdMounted) {
     return;
   }
+  // A disk error from one operation may be a glitch, like a failed presence
+  // read: have the card checked now, and let the presence check decide.
+  if (fres == FR_DISK_ERR) {
+    presenceCheckStarted = true;
+    nextPresenceCheckAt = get_absolute_time();
+    return;
+  }
   // Only the results that mean "the medium is not answering". A missing file or
   // a full lock table says nothing about the card.
-  if (fres == FR_DISK_ERR || fres == FR_NOT_READY || fres == FR_INVALID_DRIVE ||
+  if (fres == FR_NOT_READY || fres == FR_INVALID_DRIVE ||
       fres == FR_NO_FILESYSTEM) {
     DPRINTF("SD card: marking unmounted after FatFs error %d\n", (int)fres);
     sdMounted = false;

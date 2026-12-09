@@ -318,6 +318,16 @@ int __not_in_flash_func(settings_save)(SettingsContext *ctx,
                                        bool disable_interrupts) {
   if (!ctx) return -1;
 
+  // Nothing to write means settings_init did not finish: an allocation failed
+  // or the flash parameters were refused. Saving then erased the sector and
+  // wrote nothing back, and with the offset never set, the sector erased was
+  // the one at the start of flash. A first boot with nothing stored is not
+  // this: the defaults are loaded before the flash is read.
+  if (ctx->configData.entries == NULL || ctx->configData.count == 0) {
+    DPRINTF("Error: no settings to save; settings_init did not finish.\n");
+    return -1;
+  }
+
   // Check if we don't exceed the reserved space
   size_t totalUsed = ctx->configData.count * sizeof(SettingsConfigEntry);
   if (totalUsed > ctx->flashSettingsSize) {

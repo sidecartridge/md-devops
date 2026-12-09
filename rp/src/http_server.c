@@ -101,6 +101,11 @@ extern unsigned char __rom_in_ram_start__[];
 #define HTTP_DEBUG_KEEPALIVE_INTERVAL_MS 5000u
 #define HTTP_DEBUG_KEEPALIVE_COUNT 4u
 
+// A debug chunk's size line and closing CRLF, at most.
+#define DEBUG_CHUNK_OVERHEAD 16u
+// How often the main loop pushes new debug bytes to `debug tail` clients.
+#define DEBUG_STREAM_DRIVE_MS 50u
+
 typedef enum {
   HC_FREE = 0,
   HC_READ_HEADERS,
@@ -2784,25 +2789,44 @@ static void handle_debug_status(http_conn_t *c) {
 // the public ABI is "you get exactly what was emitted", so
 // octet-stream is honest.
 static void stream_debug_drive(http_conn_t *c) {
-  // Pull as many bytes as we can fit in c->resp (re-used as a
-  // scratch buffer for the chunk body).
-  uint8_t *buf = (uint8_t *)c->resp;
-  uint32_t take = debugcap_cursor_pull(&c->debug_cursor, buf,
-                                       (uint32_t)sizeof(c->resp));
-  if (take == 0) {
-    // Nothing to send right now. Don't emit a zero-length chunk
-    // (that's the chunked terminator and would close the stream).
-    // Just return and wait for the next sent_cb / poll_cb fire.
-    // The lwIP poll callback (~16 s default sweeper) will keep
-    // the connection alive even when fully idle; meanwhile any
-    // emit on the producer side will eventually surface here on
-    // a subsequent drive-call.
+  // Take bytes out of the ring only when the whole chunk fits in the send
+  // buffer: pulled and then refused (ERR_MEM), they were gone, and the stream
+  // was closed for it. Left in the ring, they go on the next drive. A chunk is
+  // its size line, the bytes and a CRLF; three writes need three queue slots.
+  u16_t room = tcp_sndbuf(c->pcb);
+  if (room <= DEBUG_CHUNK_OVERHEAD ||
+      tcp_sndqueuelen(c->pcb) + 3 > TCP_SND_QUEUELEN) {
     return;
   }
-
+  uint32_t max = (uint32_t)room - DEBUG_CHUNK_OVERHEAD;
+  if (max > (uint32_t)sizeof(c->resp)) max = (uint32_t)sizeof(c->resp);
+  uint8_t *buf = (uint8_t *)c->resp;
+  uint32_t take = debugcap_cursor_pull(&c->debug_cursor, buf, max);
+  if (take == 0) {
+    // Nothing new. No zero-length chunk: that is the terminator, and it
+    // would end the stream.
+    return;
+  }
   if (stream_send_chunk(c, (const char *)buf, (size_t)take) != ERR_OK) {
     conn_close(c);
-    return;
+  }
+}
+
+void http_server_driveStreams(void) {
+  // The debug stream was only driven from lwIP's sent and poll callbacks:
+  // with nothing in flight there is no sent callback, and poll comes every
+  // 4 s, so bytes the ST emitted reached a quiet `debug tail` up to 4 s late.
+  static uint32_t lastDriveMs;
+  uint32_t now = (uint32_t)to_ms_since_boot(get_absolute_time());
+  if (now - lastDriveMs < DEBUG_STREAM_DRIVE_MS) return;
+  lastDriveMs = now;
+  for (size_t i = 0; i < HTTP_SERVER_MAX_CONNECTIONS; i++) {
+    http_conn_t *c = &g_conns[i];
+    if (c->state == HC_STREAM_DEBUG && c->pcb != NULL) {
+      stream_debug_drive(c);
+      // Outside an lwIP callback nobody returns ERR_ABRT for us.
+      (void)conn_takeAborted();
+    }
   }
 }
 
