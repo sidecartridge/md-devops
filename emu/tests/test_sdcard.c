@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
   later(SDCARD_REMOUNT_RETRY_MS + 100);
   CHECK_INT(inits, initsBefore + 2);
   CHECK(!sdcard_isMounted());
+  CHECK_STR(bootFolder, "/devops"); /* still known, to try again with */
   cardIn = true;
   later(SDCARD_REMOUNT_RETRY_MS + 100);
   CHECK(sdcard_isMounted());
