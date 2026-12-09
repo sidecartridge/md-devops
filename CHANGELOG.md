@@ -184,6 +184,10 @@ this one.
   block. Those commands now wait until GEMDRIVE has finished its call; if
   one call lasts over a second (a very large single read or write) they
   answer `504`, and can be sent again.
+- **A Runner command sent just as a program ended** could take the place of
+  the Runner's report, and the Runner then looked busy until a reset. The
+  same went for the GEM desk accessory's reports. They now wait for the
+  report too.
 - **`runner meminfo`** gave the address of TOS's ROM header as the running
   program's basepage. It now reports the real one.
 - **A `load` or `unload` that timed out** was still carried out later, when

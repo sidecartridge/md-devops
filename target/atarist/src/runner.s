@@ -165,6 +165,11 @@ RUNNER_ABOVE_GEMDRIVE_OFFSET	equ $1800			; gemdrive_blob_size ($1400) + $400 sla
 ; above it for GEMDRIVE's stack, which starts at the region's top.
 RUNNER_STACK_TOP_OFFSET		equ $3000
 RUNNER_REGION_SIZE		equ $4000			; RELOC_DANGER_ZONE_SIZE in main.s
+; A byte in the gap between the GEMDRIVE blob ($1400) and the Runner's,
+; set while the Runner's loop or DEVOPS.ACC sends a report: the hook's
+; commands wait while it is. DEVOPS.ACC finds it at the region's address
+; (shared variable 10) plus this offset: RUNNER_HOLD_OFFSET there.
+RUNNER_HOLD_OFFSET		equ $17FE
 _memtop				equ $436
 
 ; Advanced Runner command range. Reuses the existing sentinel; the
@@ -301,6 +306,9 @@ runner_post_reloc:
 	lea	adv_active_vec(pc), a1
 	move.l	d2, (a1)
 
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a1
+	sf	(a1)				; outside the blob: clear it before the hook looks
+
 	move.w	sr, -(sp)
 	or.w	#$0700, sr
 	lea	old_adv_hook(pc), a1		; PC-rel into the relocated blob
@@ -331,7 +339,8 @@ runner_post_reloc:
 .adv_hello_unknown:
 	ori.l	#$FF00, d3			; bits 8..15 = 0xFF (unknown)
 .adv_hello_send:
-	send_sync RUNNER_CMD_DONE_HELLO, 4
+	move.w	#RUNNER_CMD_DONE_HELLO, d0
+	bsr	runner_report
 
 	; TSR mode ends here: back to main.s' tsr_function, which lets TOS
 	; boot on, and DEVOPS.ACC keeps its own cwd. send_sync restores d6,
@@ -477,7 +486,8 @@ runner_execute:
 
 	; Recover exit code and ship it to the RP.
 	move.l	(sp)+, d3
-	send_sync RUNNER_CMD_DONE_EXECUTE, 4
+	move.w	#RUNNER_CMD_DONE_EXECUTE, d0
+	bsr	runner_report
 	bra	runner_poll_loop
 
 ; RUNNER_CMD_LOAD handler. Reads RUNNER_PATH +
@@ -541,7 +551,8 @@ runner_load:
 	; $FA0000..$FAFFFF is read-only ROM emulation from the m68k's
 	; perspective — a `move.l` into that region is a bus error.
 	move.l	(sp)+, d3
-	send_sync RUNNER_CMD_DONE_LOAD, 4
+	move.w	#RUNNER_CMD_DONE_LOAD, d0
+	bsr	runner_report
 
 	; Wait for the RP to clear the sentinel before falling back
 	; into runner_poll_loop. send_sync returns once the RP's
@@ -618,7 +629,8 @@ runner_exec:
 	addq.l	#6, sp
 
 	move.l	(sp)+, d3
-	send_sync RUNNER_CMD_DONE_EXEC, 4
+	move.w	#RUNNER_CMD_DONE_EXEC, d0
+	bsr	runner_report
 
 	; Same wait_clear rationale as runner_load — Pexec(4) is fast,
 	; the m68k can race the RP's sentinel-clear if we bra back
@@ -677,7 +689,8 @@ runner_unload:
 	; the basepage flagged so subsequent unload attempts don't
 	; lie to the operator.
 	move.l	(sp)+, d3
-	send_sync RUNNER_CMD_DONE_UNLOAD, 4
+	move.w	#RUNNER_CMD_DONE_UNLOAD, d0
+	bsr	runner_report
 
 .wait_clear_unload:
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d6
@@ -721,7 +734,8 @@ runner_cd:
 
 	; Ship errno to the RP.
 	move.l	d0, d3
-	send_sync RUNNER_CMD_DONE_CD, 4
+	move.w	#RUNNER_CMD_DONE_CD, d0
+	bsr	runner_report
 	bra	runner_poll_loop
 
 ; RUNNER_CMD_RES handler. Stateless screen-resolution change for
@@ -801,7 +815,8 @@ runner_res:
 	moveq	#RUNNER_RES_ERR_BAD, d3
 
 .runner_res_done:
-	send_sync RUNNER_CMD_DONE_RES, 4
+	move.w	#RUNNER_CMD_DONE_RES, d0
+	bsr	runner_report
 	bra	runner_poll_loop
 
 ; RUNNER_CMD_MEMINFO handler. Reads system memory cookies and the
@@ -908,7 +923,11 @@ runner_meminfo:
 .mi_decoded:
 
 	; Ship the struct to the RP. send_write_sync expects a4 = buffer.
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
+	st	(a0)				; the hook's commands wait: see runner_report
 	send_write_sync RUNNER_CMD_DONE_MEMINFO, 24
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
+	sf	(a0)
 
 	lea	24(sp), sp			; pop struct
 	bra	runner_poll_loop
@@ -974,6 +993,9 @@ adv_hook_handler:
 	cmp.l	a0, sp
 	bhs	adv_chain_to_old		; on GEMDRIVE's stack: later
 .adv_gemdrive_idle:
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
+	tst.b	(a0)
+	bne	adv_chain_to_old		; a report on its way, the Runner's or DEVOPS.ACC's: later
 	cmpi.l	#RUNNER_ADV_CMD_MEMINFO, d0
 	beq	adv_meminfo_isr
 	cmpi.l	#RUNNER_ADV_CMD_JUMP, d0
@@ -1209,6 +1231,38 @@ adv_cache_off:
 ; field and keeps _run at $602C, or at $873C in the Spanish version
 ; (country code 4 in bits 1..15 of os_conf). Trashes d0/a0.
 ; ---------------------------------------------------------------
+;
+; runner_report — send_sync of a 4-byte report from the Runner's loop.
+; In:  d0.w = the report command, d3.l = its payload
+; Out: d0 as send_sync leaves it; d1-d7 kept
+;
+; The hook's commands (meminfo, load chunks, jump) send commands of their
+; own from the interrupt, with the token this one takes from the same
+; seed. One sent in the middle of this one cut it short and was then
+; answered in its place, and the report was lost. The hold byte makes
+; them wait for a later interrupt, as they do while GEMDRIVE is in a call.
+;
+runner_report:
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
+	st	(a0)
+	movem.l	d1-d7, -(sp)
+	move.w	d0, d6				; the command, for each try
+	move.w	#CMD_RETRIES_COUNT, d7
+.report_try:
+	movem.l	d3/d6-d7, -(sp)			; the sender changes them
+	move.w	d6, d0
+	moveq	#4, d1
+	bsr	send_sync_command_to_sidecart
+	movem.l	(sp)+, d3/d6-d7
+	tst.w	d0
+	beq.s	.report_sent
+	dbf	d7, .report_try
+.report_sent:
+	movem.l	(sp)+, d1-d7
+	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
+	sf	(a0)
+	rts
+
 runner_store_basepage:
 	move.l	$4F2.w, a0			; _sysbase: the OS header
 	cmp.w	#$0102, 2(a0)			; os_version
