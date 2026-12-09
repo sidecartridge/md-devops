@@ -1256,47 +1256,53 @@ gemdrive_trap:
 	bls.s	.pexec_read_all
 	move.l	d0, d4
 .pexec_read_all:
-	movem.l	d4/d6, -(sp)
+	move.l	d6, -(sp)
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	bsr	.Fread_core
-	movem.l	(sp)+, d4/d6
+	move.l	(sp)+, d6
 	; Its result counts: a failed or short read was relocated and run.
 	tst.l	d0
 	bmi.s	.pexec_read_failed		; the read's own error
-	cmp.l	d4, d0
-	beq.s	.pexec_read_no_room		; filled the room: the fixups may go on
 	cmp.l	d6, d0
 	bcc.s	.pexec_read_whole
 	moveq	#GEMDOS_EPLFMT, d0		; shorter than its header says
-	bra.s	.pexec_read_failed
-.pexec_read_no_room:
-	moveq	#GEMDOS_ENSMEM, d0
 .pexec_read_failed:
 	move.l	GEMDRIVE_EXEC_PD, a4		; the basepage (p_lowtpa)
 	bra	.pexec_free_exit
 .pexec_read_whole:
+	move.l	d0, -(sp)			; how much was read, for the fixups below
 
 	; Close the file.
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	send_sync CMD_FCLOSE_CALL, 2
+	move.l	(sp)+, d3			; the bytes read
+	move.l	GEMDRIVE_EXEC_PD, a4		; the basepage, should it have to go
 	move.w	GEMDRIVE_FCLOSE_STATUS, d0
 	ext.l	d0
-	bmi	.pexec_exit
+	bmi	.pexec_free_closed
 
 	; An absolute program (ph_absflag) is loaded where it is and not relocated,
 	; as by TOS: relocating it changed its code.
 	tst.w	GEMDRIVE_EXEC_HEADER+PRG_ABSFLAG
 	bne	.pexec_zero_bss_no_reloc
 
-	; Walk the relocation table and apply fixups (standard PRG format).
+	; Walk the relocation table and apply fixups (standard PRG format). The
+	; table is read no further than the file was (d3), and a fixup lands
+	; inside the program's own memory (below p_hitpa, d4): a table with no
+	; end mark was followed into whatever lay after it in memory, and the
+	; longs it pointed at, anywhere, were changed. No tighter than that:
+	; where in its memory a program has its fixups is its own business.
 	lea	GEMDRIVE_EXEC_PD, a5
 	move.l	8(a5), a5			; text base
 	move.l	a5, d1
 	move.l	a5, a6
+	add.l	d1, d3				; the end of what was read
 
 	lea	GEMDRIVE_EXEC_HEADER, a4
 	add.l	2(a4), a5
 	add.l	6(a4), a5
+	move.l	GEMDRIVE_EXEC_PD+4, d4		; p_hitpa
+	subq.l	#4, d4				; the last place a fixup can be
 	add.l	14(a4), a5
 	; The fixup table follows the symbols, and a symbol table can have
 	; an odd size, so its first offset is read a byte at a time: a long
@@ -1311,8 +1317,12 @@ gemdrive_trap:
 	add.l	d0, a6
 	moveq	#0, d0
 .pexec_fixup_apply:
+	cmp.l	d4, a6
+	bhi.s	.pexec_fixup_bad
 	add.l	d1, (a6)
 .pexec_fixup_next:
+	cmp.l	d3, a5
+	bhs.s	.pexec_fixup_cut
 	move.b	(a5)+, d0
 	beq.s	.pexec_zero_bss
 	cmp.b	#1, d0
@@ -1322,6 +1332,20 @@ gemdrive_trap:
 .pexec_fixup_skip_bump:
 	add.w	d0, a6
 	bra.s	.pexec_fixup_apply
+
+; The table ran to the end of what was read with no end mark. Read up to the
+; top of the program's memory, it goes on in the file: no room. Otherwise the
+; file ended, or the table is longer than the 64 KB read after the symbols.
+.pexec_fixup_cut:
+	cmp.l	GEMDRIVE_EXEC_PD+4, d3		; p_hitpa
+	bne.s	.pexec_fixup_bad
+	moveq	#GEMDOS_ENSMEM, d0
+	bra.s	.pexec_fixup_fail
+.pexec_fixup_bad:
+	moveq	#GEMDOS_EPLFMT, d0
+.pexec_fixup_fail:
+	move.l	GEMDRIVE_EXEC_PD, a4
+	bra	.pexec_free_closed
 
 .pexec_zero_bss_no_reloc:
 ; Clearing the memory the program is about to be given
@@ -1423,9 +1447,16 @@ gemdrive_trap:
 
 ; The program cannot be loaded once TOS has made its basepage: free that, and
 ; the environment Pexec mode 5 copied for it, as TOS's own loader does, then
-; close the file. d0 the answer, a4 the basepage. Left behind, each failed
-; start lost the TPA, which is nearly all free memory.
+; close the file if it is still open. d0 the answer, a4 the basepage. Left
+; behind, each failed start lost the TPA, which is nearly all free memory.
+.pexec_free_closed:
+	bsr.s	.pexec_free_child
+	bra	.pexec_exit
 .pexec_free_exit:
+	bsr.s	.pexec_free_child
+	bra.s	.pexec_hdr_error
+
+.pexec_free_child:
 	move.l	d0, -(sp)
 	reentry_gem_lock
 	move.l	BASEPAGE_ENV(a4), -(sp)
@@ -1438,7 +1469,7 @@ gemdrive_trap:
 	addq.l	#6, sp
 	reentry_gem_unlock
 	move.l	(sp)+, d0
-	bra.s	.pexec_hdr_error
+	rts
 
 .pexec_close_exit_fix_hdr_buf:
 	lea	32(sp), sp

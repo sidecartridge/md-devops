@@ -286,17 +286,26 @@ void sdcard_noteResult(FRESULT fres) {
   if (!sdMounted) {
     return;
   }
-  // A disk error from one operation may be a glitch, like a failed presence
-  // read: have the card checked now, and let the presence check decide.
+  // A disk error from one operation may be a glitch, like one failed presence
+  // read, so the card is asked itself, here and now: it is gone when that
+  // read fails as well, two in a row. Asked at the next poll instead, a
+  // pulled card stayed "mounted" for seconds, and the requests in between
+  // answered a disk error where they should say there is no card.
   if (fres == FR_DISK_ERR) {
-    presenceCheckStarted = true;
-    nextPresenceCheckAt = get_absolute_time();
-    return;
+    // The operation that failed may have used up seconds of timeouts, and
+    // this read can take as long again on a card that is gone. The phase
+    // stays the caller's (GEMDRIVE or an HTTP request), which is where a
+    // hang here would be.
+    health_feed();
+    if (disk_read(0, presenceBuf, 0, 1) == RES_OK) {
+      presenceFailures = 0;
+      return;
+    }
   }
   // Only the results that mean "the medium is not answering". A missing file or
   // a full lock table says nothing about the card.
-  if (fres == FR_NOT_READY || fres == FR_INVALID_DRIVE ||
-      fres == FR_NO_FILESYSTEM) {
+  if (fres == FR_DISK_ERR || fres == FR_NOT_READY ||
+      fres == FR_INVALID_DRIVE || fres == FR_NO_FILESYSTEM) {
     DPRINTF("SD card: marking unmounted after FatFs error %d\n", (int)fres);
     sdMounted = false;
     mountedFsPtr = NULL;
