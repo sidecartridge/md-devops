@@ -127,6 +127,18 @@ SECTIONS
     __binary_info_end = .;
     . = ALIGN(4);
 
+    /* The cartridge-command DMA ring (commemul.c) wraps on its own size, 8 KB,
+     * so it has to start on an 8 KB boundary. In .bss it went wherever .data
+     * ended, rounded up to the next 8 KB: .data had 308 bytes left before a
+     * boundary, and 620 more bytes of RAM-resident code then cost 8 KB of
+     * heap. First in RAM, which starts aligned, it costs nothing and nothing
+     * else can move it. */
+    .comm_ring (NOLOAD) : {
+        KEEP(*(.comm_ring))
+    } > RAM
+    ASSERT((ADDR(.comm_ring) & 0x1FFF) == 0,
+        "the cartridge-command ring must start on an 8 KB boundary")
+
    .ram_vector_table (NOLOAD): {
         *(.ram_vector_table)
     } > RAM
