@@ -31,6 +31,12 @@
  *   fdel-missing Fdelete of a missing file, and in a missing folder, answer
  *                EFILNF (-33)
  *   seek-mode    Fseek with an unknown mode answers EINVFN (-32)
+ *   ren-drive    Frename to a name on another drive answers ENSAME (-48),
+ *                and EFILNF (-33) when the file to rename is missing
+ *   open-mode3   Fopen with mode 3 opens for writing as well, as TOS does
+ *   del-open     Fdelete of a file that is open answers EACCDN (-36)
+ *   path-long    a path longer than GEMDOS takes answers EPTHNF (-34),
+ *                rather than acting on the name cut short
  *   dfree        Dfree's free bytes fit in a positive 32-bit long
  *
  * Build: ./build.sh (m68k-atari-mint-gcc + libcmini in stcmd's docker).
@@ -226,6 +232,28 @@ int main(void) {
   r = Fseek(0, (short)h, 7);
   check("seek-mode", r == -32, "returned", r);
   Fclose((short)h);
+
+  /* Renames across drives, Fopen's mode, deleting an open file. */
+  r = Frename(0, "A.BIN", "A:\\A2.BIN");
+  i = Frename(0, "NOFILE.XYZ", "A:\\A2.BIN");
+  check("ren-drive", r == -48 && i == -33, "returned", r == -48 ? i : r);
+  h = Fopen("B.BIN", 3);
+  r = h >= 0 ? Fwrite((short)h, 1, "Z") : h;
+  if (h >= 0) Fclose((short)h);
+  check("open-mode3", r == 1, "Fwrite returned", r);
+  h = Fopen("B.BIN", 0);
+  r = Fdelete("B.BIN");
+  if (h >= 0) Fclose((short)h);
+  check("del-open", r == -36, "returned", r);
+
+  /* A path longer than the 128 bytes GEMDOS takes. */
+  {
+    static char longpath[200];
+    for (i = 0; i < 190; i++) longpath[i] = (i % 9 == 8) ? '\\' : 'D';
+    longpath[190] = '\0';
+    r = Fopen(longpath, 0);
+    check("path-long", r == -34, "returned", r);
+  }
 
   /* Free space as TOS multiplies it: a positive 32-bit long. */
   {

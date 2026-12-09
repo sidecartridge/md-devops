@@ -114,6 +114,14 @@ AUTO folder instead.
   themselves look the folder up on the current drive whatever the letter.
 - **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
   `Ddelete("FILE.TXT")` deleted the file.
+- **Renaming a file to another drive** renamed it inside the GEMDRIVE
+  folder instead; it now answers ENSAME (-48), as TOS does. **`Fopen`
+  with mode 3** opened read-only, so the program's writes failed; it now
+  opens for reading and writing, and other modes by their low two bits,
+  as TOS does. **Deleting a file that is open** answers EACCDN (-36)
+  instead of an internal error. **A path too long for GEMDRIVE** is
+  refused (EPTHNF, -34) instead of being cut short, which could make a
+  program read, write or delete another file.
 - **Free space on a large card** showed as its size modulo 4 GB (a 32 GB
   card had about 720 MB free): it is now capped where TOS can count it.
 
@@ -223,6 +231,11 @@ this one.
 - **`sidecart rom4 write` with an `offset` the cartridge could not read**
   (a bad `%` escape, or none) wrote the data as if it were frames, at
   offset 0. It is now refused.
+- **A file that is open on the Atari** made a download, a listing or a
+  delete answer `500 disk_error`; it now answers `409 conflict`, and an
+  upload with no card in answers *no SD card*, as the other routes do.
+  `HEAD` requests get the headers only, and `HEAD runner/meminfo` no
+  longer stops the Atari to ask it.
 - **A `debug tail` that went away without closing** (a laptop asleep, a
   dropped network) kept one of the two connections until the cartridge
   restarted. It is now let go within about a minute.

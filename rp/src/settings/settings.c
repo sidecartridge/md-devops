@@ -242,8 +242,11 @@ int settings_init(SettingsContext *ctx,
   size_t maxEntries = ctx->flashSettingsSize / sizeof(SettingsConfigEntry);
   DPRINTF("Max entries count: %zu\n", maxEntries);
 
-  if (defaultNumEntries > maxEntries) {
-    DPRINTF("Error: %u default entries do not fit in %zu slots.\n",
+  // The magic entry is added in front of the defaults below, so it needs a
+  // slot too: with exactly maxEntries defaults the last one was dropped when
+  // the count was clamped.
+  if ((size_t)defaultNumEntries + 1u > maxEntries) {
+    DPRINTF("Error: %u default entries and the magic do not fit in %zu slots.\n",
             (unsigned)defaultNumEntries, maxEntries);
     return -1;
   }

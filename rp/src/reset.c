@@ -19,10 +19,10 @@ void reset_device() {
 }
 
 void reset_deviceAndEraseFlash() {
-  // Erase the settings
-  DPRINTF("Erasing the flash memory\n");
+  // Erase the global settings (the sector gconfig owns); the app lookup
+  // table is not touched, whatever the old trace here said.
+  DPRINTF("Erasing the global settings\n");
   settings_erase(gconfig_getContext());
-  DPRINTF("Erasing the app lookup table\n");
   sleep_ms(SEC_TO_MS);
 
   // Reset the device
