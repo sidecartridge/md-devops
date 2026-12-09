@@ -253,19 +253,33 @@ bool emul_getRunnerLastResErrno(int32_t *out);
 
 /**
  * @brief Record a MEMINFO submission (HTTP handler is about to fire
- *        RUNNER_CMD_MEMINFO and spin waiting for the m68k to reply).
- *        Sets last_command=MEMINFO, started_at_ms, busy=true, marks
- *        the snapshot stale.
+ *        RUNNER_CMD_MEMINFO or RUNNER_ADV_CMD_MEMINFO and spin waiting for
+ *        the m68k to reply). Marks the response as pending.
+ *
+ * @param foreground true for `runner meminfo`, a command like the others:
+ *        it sets last_command=MEMINFO and started_at_ms and holds the busy
+ *        lock. false for the hook's meminfo (`adv/meminfo`, the range check
+ *        of `adv/load`), which is answered alongside whatever is running and
+ *        leaves the busy lock and last_* alone.
  */
-void emul_recordRunnerMeminfoSubmit(uint32_t now_ms);
+void emul_recordRunnerMeminfoSubmit(uint32_t now_ms, bool foreground);
 
 /**
  * @brief Record a MEMINFO completion (RUNNER_CMD_DONE_MEMINFO).
- *        Stashes the snapshot, marks it fresh, clears busy,
- *        timestamps finished_at_ms.
+ *        Stashes the snapshot. If it answers the pending request, clears
+ *        the pending flag and, for a foreground one, sets finished_at_ms
+ *        and clears busy. An answer that comes after its request timed out
+ *        only updates the snapshot.
  */
 void emul_recordRunnerMeminfoDone(const runner_meminfo_t *snap,
                                   uint32_t now_ms);
+
+/**
+ * @brief Record a MEMINFO request that timed out: clears the pending flag
+ *        and, for a foreground one, the busy lock. The snapshot stays as it
+ *        was: there is no new one.
+ */
+void emul_recordRunnerMeminfoTimeout(uint32_t now_ms);
 
 /**
  * @brief Whether the last RUNNER_CMD_DONE_MEMINFO has arrived since

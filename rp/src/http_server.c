@@ -2547,16 +2547,15 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
   runner_meminfo_t snap;
   if (!emul_isRunnerMeminfoReady() || !emul_getRunnerMeminfo(&snap)) {
     uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-    emul_recordRunnerMeminfoSubmit(now_ms);
+    emul_recordRunnerMeminfoSubmit(now_ms, false);
     SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
     absolute_time_t deadline =
         delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
     while (!emul_isRunnerMeminfoReady()) {
       http_spinTick();
       if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
-        runner_meminfo_t empty = {0};
         uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-        emul_recordRunnerMeminfoDone(&empty, fail_ms);
+        emul_recordRunnerMeminfoTimeout(fail_ms);
         write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                     "Runner did not respond to meminfo within 1 s");
         return false;
@@ -2613,7 +2612,7 @@ static void handle_runner_adv_meminfo(http_conn_t *c) {
   if (!runner_require_active(c)) return;
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-  emul_recordRunnerMeminfoSubmit(now_ms);
+  emul_recordRunnerMeminfoSubmit(now_ms, false);
   SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
 
   absolute_time_t deadline =
@@ -2622,8 +2621,7 @@ static void handle_runner_adv_meminfo(http_conn_t *c) {
     http_spinTick();
     if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
       uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-      runner_meminfo_t empty = {0};
-      emul_recordRunnerMeminfoDone(&empty, fail_ms);
+      emul_recordRunnerMeminfoTimeout(fail_ms);
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 1 s");
       return;
@@ -2963,7 +2961,7 @@ static void handle_runner_meminfo(http_conn_t *c) {
   if (!runner_require_idle(c)) return;
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-  emul_recordRunnerMeminfoSubmit(now_ms);
+  emul_recordRunnerMeminfoSubmit(now_ms, true);
   // TSR mode has no poll loop; the interrupt hook sends the same reply.
   SEND_COMMAND_TO_DISPLAY(emul_isRunnerTsrMode() ? RUNNER_ADV_CMD_MEMINFO
                                                  : RUNNER_CMD_MEMINFO);
@@ -2975,8 +2973,7 @@ static void handle_runner_meminfo(http_conn_t *c) {
     if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
       // Timeout — clear busy and report.
       uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-      runner_meminfo_t empty = {0};
-      emul_recordRunnerMeminfoDone(&empty, fail_ms);  // unblocks busy
+      emul_recordRunnerMeminfoTimeout(fail_ms);  // unblocks busy
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 1 s");
       return;

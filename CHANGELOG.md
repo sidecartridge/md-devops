@@ -184,6 +184,10 @@ this one.
   block. Those commands now wait until GEMDRIVE has finished its call; if
   one call lasts over a second (a very large single read or write) they
   answer `504`, and can be sent again.
+- **A Runner command sent just as a program ended** could take the place of
+  the Runner's report, and the Runner then looked busy until a reset. The
+  same went for the GEM desk accessory's reports. They now wait for the
+  report too.
 - **`runner meminfo`** gave the address of TOS's ROM header as the running
   program's basepage. It now reports the real one.
 - **A `load` or `unload` that timed out** was still carried out later, when
@@ -192,6 +196,11 @@ this one.
 
 ### The API
 
+- **`runner adv meminfo` while a program ran** marked the Runner as free, so
+  a second `runner run` was accepted beside the first, and `runner status`
+  forgot what was running. It now leaves both alone. One that timed out
+  also made every later `runner adv load` fail with `ram_overflow` until
+  the Atari was reset.
 - **Every 503 reply** carries `Retry-After: 1`, as documented. Three kinds
   of error left it out.
 - **The Runner's *busy* reply** had an empty body, so the CLI could only

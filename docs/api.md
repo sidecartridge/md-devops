@@ -1065,6 +1065,11 @@ snapshot is read: this endpoint dispatches the read from inside
 the VBL ISR (or `etv_timer`), so it works against wedged programs
 the foreground meminfo can't reach. Synchronous, 1 s timeout.
 
+It runs alongside whatever the Runner is doing: it does not take the
+busy lock and does not change `last_command` in `runner status`, so a
+command in flight stays in flight. A timeout (`504`) leaves the last
+snapshot as it was; `adv/load` uses that snapshot for its range check.
+
 **`curl`**:
 ```sh
 curl -X POST http://sidecart.local/api/v1/runner/adv/meminfo

@@ -37,6 +37,9 @@ CMD_MAGIC_SENTINEL_ADDR	equ SHARED_BLOCK_ADDR
 SHARED_VARIABLES_ADDR	equ (SHARED_BLOCK_ADDR + $10)
 APP_FREE_ADDR		equ (SHARED_BLOCK_ADDR + $300)
 DRIVE_NUMBER_ADDR	equ (SHARED_VARIABLES_ADDR + 12*4)	; GEMDRIVE drive, 0 = A:
+GEMDRIVE_RELOC_ADDR	equ (SHARED_VARIABLES_ADDR + 10*4)	; the protected region's address
+RUNNER_HOLD_OFFSET	equ $17FE				; the hold byte there (runner.s)
+_memtop			equ $436
 RUNNER_BASE		equ (APP_FREE_ADDR + $1800)
 RUNNER_PATH		equ (RUNNER_BASE + $000)		; NUL-terminated
 RUNNER_CMDLINE		equ (RUNNER_BASE + $080)		; TOS length-prefixed
@@ -131,7 +134,9 @@ aes	macro
 report	macro
 	move.l	#\2, last_cmd
 	move.l	result, d3
+	bsr	hold_on
 	send_sync \1, 4
+	bsr	hold_off
 	tst.w	d0
 	beq.s	.\@acked
 	move.l	#\2, unacked_cmd
@@ -161,7 +166,9 @@ acc_start:
 	aes	MENU_REGISTER, 1, 1, 1, 0
 
 	bsr	cache_off
+	bsr	hold_on
 	send_sync RUNNER_CMD_DONE_ACC_HELLO, 0
+	bsr	hold_off
 	trace	text_ready
 	bsr	cache_back
 
@@ -351,6 +358,21 @@ do_cd:
 ; the cartridge, and cache_back turns it on again if it was; a program the
 ; accessory starts runs between the two. The RP says which machine this
 ; is, from the boot: no other has the register.
+; The Runner's interrupt hook sends commands of its own from the
+; interrupt, with the token a report takes from the same seed. One sent in
+; the middle of a report cut it short and was answered in its place. While
+; a byte in the Runner's region is set, the hook leaves its commands for a
+; later interrupt. The region is only the Runner's once the cartridge has
+; taken it from TOS (_memtop at or below it): with this accessory copied
+; to a boot drive and the cartridge left by Exit, it is free memory, and
+; the byte is left alone. _memtop needs supervisor mode.
+hold_on:
+	pea	hold_on_super(pc)
+	bra.s	supexec
+hold_off:
+	pea	hold_off_super(pc)
+	bra.s	supexec
+
 cache_off:
 	pea	cache_off_super(pc)
 	bra.s	supexec
@@ -360,6 +382,19 @@ supexec:
 	move.w	#XB_SUPEXEC, -(sp)
 	trap	#14
 	addq.l	#6, sp
+	rts
+
+hold_on_super:
+	moveq	#-1, d0
+	bra.s	hold_set
+hold_off_super:
+	moveq	#0, d0
+hold_set:
+	move.l	GEMDRIVE_RELOC_ADDR, a0
+	cmp.l	_memtop.w, a0
+	bcs.s	.hold_free			; below _memtop: TOS's memory, not the Runner's
+	move.b	d0, RUNNER_HOLD_OFFSET(a0)
+.hold_free:
 	rts
 
 cache_off_super:

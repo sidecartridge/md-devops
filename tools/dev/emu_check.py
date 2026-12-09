@@ -270,8 +270,9 @@ class Run:
                     stop.set()
                     during.join()
                 if ok and during:
-                    # The repeated command is now the Runner's last one, so
-                    # the program's exit code comes from the firmware's log.
+                    # The repeated command may become the Runner's last one
+                    # (a foreground `runner meminfo` does), so the program's
+                    # exit code comes from the firmware's log.
                     done = [line for line in self.log.read_text(errors="replace").splitlines()
                             if "Runner: EXECUTE done" in line]
                     out = done[count - 1].split("DevOps: ")[-1]
