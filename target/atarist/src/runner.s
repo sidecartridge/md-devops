@@ -160,6 +160,11 @@ RUNNER_ADV_LOAD_BUF		equ (APP_FREE_ADDR + RUNNER_ADV_LOAD_BUF_OFFSET)
 RUNNER_BLOB_CART_ADDR		equ (ROM4_ADDR + $1C00)		; cartridge source
 RUNNER_BLOB_SIZE_BYTES		equ $C00			; matches devops.ld slot
 RUNNER_ABOVE_GEMDRIVE_OFFSET	equ $1800			; gemdrive_blob_size ($1400) + $400 slack
+; The top of the foreground Runner's own stack, as an offset in that
+; region: 3 KB of stack above the Runner blob ($2400), and 4 KB left
+; above it for GEMDRIVE's stack, which starts at the region's top.
+RUNNER_STACK_TOP_OFFSET		equ $3000
+RUNNER_REGION_SIZE		equ $4000			; RELOC_DANGER_ZONE_SIZE in main.s
 _memtop				equ $436
 
 ; Advanced Runner command range. Reuses the existing sentinel; the
@@ -335,6 +340,15 @@ runner_post_reloc:
 	bne.s	.foreground
 	rts
 .foreground:
+	; From here the Runner never returns to TOS's boot code, and it
+	; leaves TOS's boot stack for one of its own. That stack is the one
+	; TOS gives every program for its interrupts and traps, from its top
+	; down, and the Runner's frame sat 88 bytes under that top: when the
+	; Runner started a program, TOS kept the Runner's registers and return
+	; address there, and a 200 Hz timer interrupt taken inside the VBL
+	; handler while the program ran (132 bytes deep) wrote over them. The
+	; ST then crashed as the program ended, mostly on a 2nd or 3rd run.
+	lea	runner_entry+(RUNNER_STACK_TOP_OFFSET-RUNNER_ABOVE_GEMDRIVE_OFFSET)(pc), sp
 
 	; --- Known cwd baseline. Whether we landed here from a cold boot,
 	; a runner reset, or the [U] menu pick, force the current drive
@@ -945,6 +959,21 @@ adv_hook_handler:
 	; In our range. Compare against each known command code.
 	cmpi.l	#RUNNER_ADV_CMD_RESET, d0
 	beq	adv_force_reset
+	; The rest send commands of their own, and must not while GEMDRIVE
+	; is inside a call: both would take their token from the same seed,
+	; and a command sent from here in the middle of one of GEMDRIVE's
+	; cuts it short and then answers it, so the program's read or write
+	; went on with a result the RP never gave (a file short of a block).
+	; GEMDRIVE works on its own stack, the top 4 KB of the region, so an
+	; interrupt taken there waits: the command is still in the sentinel
+	; at the next one.
+	lea	runner_entry+(RUNNER_REGION_SIZE-RUNNER_ABOVE_GEMDRIVE_OFFSET)(pc), a0
+	cmp.l	a0, sp
+	bhs.s	.adv_gemdrive_idle		; above the region
+	lea	-(RUNNER_REGION_SIZE-RUNNER_STACK_TOP_OFFSET)(a0), a0
+	cmp.l	a0, sp
+	bhs	adv_chain_to_old		; on GEMDRIVE's stack: later
+.adv_gemdrive_idle:
 	cmpi.l	#RUNNER_ADV_CMD_MEMINFO, d0
 	beq	adv_meminfo_isr
 	cmpi.l	#RUNNER_ADV_CMD_JUMP, d0

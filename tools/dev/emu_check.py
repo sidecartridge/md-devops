@@ -34,6 +34,7 @@ Usage:
 """
 import argparse
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -173,7 +174,9 @@ class Run:
             10 ** 6, self.log,
             [f"wifi_forward=tcp:{self.port}:80", f"flash={self.flash}"],
             ["--cmd-fifo", str(self.fifo), "--screenshot-dir", str(self.work),
-             "--confirm-quit", "false"],
+             "--confirm-quit", "false"]
+            # More Hatari options for a hunt, e.g. "--trace gemdos,cpu_exception".
+            + os.environ.get("EMU_CHECK_HATARI_ARGS", "").split(),
             timeout=self.args.timeout)
         try:
             self.milestones()
@@ -260,8 +263,20 @@ class Run:
             for count, (prog, code) in enumerate(self.programs(), start=1):
                 name = Path(prog).name
                 rc, out = self.cli("runner", "run", name)
-                ok = rc == 0 and self.wait_log("Runner: EXECUTE done", 120, count)
-                if ok:
+                stop, during = self.start_during()
+                ok = rc == 0 and self.wait_log("Runner: EXECUTE done",
+                                               self.args.run_timeout, count)
+                if during:
+                    stop.set()
+                    during.join()
+                if ok and during:
+                    # The repeated command is now the Runner's last one, so
+                    # the program's exit code comes from the firmware's log.
+                    done = [line for line in self.log.read_text(errors="replace").splitlines()
+                            if "Runner: EXECUTE done" in line]
+                    out = done[count - 1].split("DevOps: ")[-1]
+                    ok = out.endswith(f"exit_code={code}")
+                elif ok:
                     rc, out = self.cli("runner", "status")
                     ok = f"/{name} (exit={code})".upper() in out.upper()
                 elif self.halted():
@@ -273,6 +288,25 @@ class Run:
             time.sleep(1)
             reader.terminate()
             reader.wait()
+
+    def start_during(self):
+        """--during: that sidecart command, over and over, while a program
+        runs. Its replies are not judged: the program's exit code is."""
+        if not self.args.during:
+            return None, None
+        stop, argv, calls = threading.Event(), shlex.split(self.args.during), [0, 0]
+
+        def loop():
+            while not stop.is_set():
+                rc, _ = self.cli(*argv)
+                calls[0] += 1
+                calls[1] += rc == 0
+            self.record(f"during: {self.args.during}", calls[0] > 0,
+                        f"{calls[0]} calls, {calls[1]} answered ok")
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        return stop, thread
 
     def programs(self):
         """(path, expected exit code) of each --run PROG[@N]."""
@@ -294,6 +328,11 @@ def main():
     ap.add_argument("--run", action="append", metavar="PROG",
                     help="a .TOS/.PRG to run through the Runner, PROG@N to "
                     "expect exit code N (repeatable)")
+    ap.add_argument("--run-timeout", type=int, default=120, metavar="SECONDS",
+                    help="how long each --run program may take (default 120)")
+    ap.add_argument("--during", metavar="COMMAND",
+                    help='a sidecart command to repeat while each --run program '
+                    'runs, e.g. "runner adv meminfo"')
     ap.add_argument("--mode", choices=["u", "g"], default="u",
                     help="u: let the countdown start the Runner (default); "
                     "g: press [G] on the menu")
