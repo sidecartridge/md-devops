@@ -289,6 +289,15 @@ void emul_recordRunnerMeminfoTimeout(uint32_t now_ms);
 bool emul_isRunnerMeminfoReady(void);
 
 /**
+ * @brief Whether the Runner is on its way back after a reset: from
+ *        `runner reset` (or the ST's own reset) until the Runner's HELLO.
+ *        The reset command sits in the sentinel until the Runner's hook
+ *        takes it, and any other command written there before then
+ *        replaced it.
+ */
+bool emul_isRunnerRestarting(void);
+
+/**
  * @brief Read out the last MEMINFO snapshot. Returns true and copies
  *        the struct into *out if a snapshot is available; false
  *        otherwise (no snapshot recorded yet, or session was reset).
