@@ -8,6 +8,13 @@
  *              fixup table points into its own code, which would change
  *   truncated  a file shorter than its header says is refused (any GEMDOS
  *              error), not run
+ *   appended   a program with 70,000 bytes after its fixup table (data a
+ *              program keeps in its own file) runs: the loader has no use
+ *              for them
+ *   fix-cut    a fixup table that runs to the end of the file with no end
+ *              mark is refused, not followed into what lies after it in
+ *              memory. Refusing is GEMDRIVE's choice: what TOS's own loader
+ *              answers has not been measured
  *   too-big    a program whose BSS does not fit in memory is refused with
  *              ENSMEM (-39), not loaded over the system
  *   no-memory  with all free memory taken, Pexec answers ENSMEM (-39)
@@ -80,9 +87,10 @@ static const unsigned char pterm42[10] = {0x3F, 0x3C, 0x00, 0x42, 0x3F,
                                           0x3C, 0x00, 0x4C, 0x4E, 0x41};
 
 /* A program file: the header, `text` (tsize in the header may say more), no
- * data or symbols, then `fix` (the fixup table). */
+ * data or symbols, then `fix` (the fixup table) and `extra` bytes of $55. */
 static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
-                    int absflag, const unsigned char *fix, long fixlen) {
+                    int absflag, const unsigned char *fix, long fixlen,
+                    long extra) {
   unsigned char h[28];
   long fd, i;
   for (i = 0; i < 28; i++) h[i] = 0;
@@ -95,6 +103,14 @@ static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
   Fwrite((short)fd, 28, h);
   Fwrite((short)fd, sizeof(pterm42), (void *)pterm42);
   if (fixlen > 0) Fwrite((short)fd, fixlen, (void *)fix);
+  if (extra > 0) {
+    static unsigned char pad[1000];
+    for (i = 0; i < (long)sizeof(pad); i++) pad[i] = 0x55;
+    for (; extra > 0; extra -= i) {
+      i = extra > (long)sizeof(pad) ? (long)sizeof(pad) : extra;
+      Fwrite((short)fd, i, pad);
+    }
+  }
   Fclose((short)fd);
   return 1;
 }
@@ -106,6 +122,8 @@ int main(void) {
   /* First fixup at offset 2: the long there is $00423F3C, the operand of the
    * first instruction and the opcode of the second. */
   static const unsigned char fix2[6] = {0, 0, 0, 2, 0, 0};
+  /* A table that never ends: the first fixup at 2, then one every 4 bytes. */
+  static const unsigned char fixcut[8] = {0, 0, 0, 2, 4, 4, 4, 4};
   long freeBefore, r;
 
   out("LOADTEST: how programs are loaded\n");
@@ -113,10 +131,12 @@ int main(void) {
   out("largest free block before: ");
   outnum(freeBefore);
   out("\n");
-  if (!make_prg("LT1.PRG", 10, 0, 0, nofix, 4) ||
-      !make_prg("LT2.PRG", 10, 0, 1, fix2, 6) ||
-      !make_prg("LT3.PRG", 0x2000, 0, 0, nofix, 4) ||
-      !make_prg("LT4.PRG", 10, 0x00F00000UL, 0, nofix, 4)) {
+  if (!make_prg("LT1.PRG", 10, 0, 0, nofix, 4, 0) ||
+      !make_prg("LT2.PRG", 10, 0, 1, fix2, 6, 0) ||
+      !make_prg("LT3.PRG", 0x2000, 0, 0, nofix, 4, 0) ||
+      !make_prg("LT4.PRG", 10, 0x00F00000UL, 0, nofix, 4, 0) ||
+      !make_prg("LT5.PRG", 10, 0, 0, nofix, 4, 70000L) ||
+      !make_prg("LT6.PRG", 10, 0, 0, fixcut, 8, 0)) {
     out("FAIL cannot write the test programs\n");
     return 99;
   }
@@ -127,6 +147,10 @@ int main(void) {
   check("abs-flag", r == 0x42, "returned", r);
   r = run("LT3.PRG");
   check("truncated", r < 0, "returned", r);
+  r = run("LT5.PRG");
+  check("appended", r == 0x42, "returned", r);
+  r = run("LT6.PRG");
+  check("fix-cut", r < 0, "returned", r);
   r = run("LT4.PRG");
   check("too-big", r == -39, "returned", r);
   {
@@ -143,6 +167,8 @@ int main(void) {
   Fdelete("LT2.PRG");
   Fdelete("LT3.PRG");
   Fdelete("LT4.PRG");
+  Fdelete("LT5.PRG");
+  Fdelete("LT6.PRG");
   out("LOADTEST: ");
   outnum(failures);
   out(" failed\n");
