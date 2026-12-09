@@ -12,6 +12,33 @@ env:
   ARM_TOOLCHAIN_VERSION: 14.2.rel1
 
 jobs:
+  # Everything that is checked without a device or an emulator: the host
+  # CLI's unit tests, and the firmware's own (emu/tests), which are its C code
+  # built for this computer as EmuMD builds it. No ARM toolchain, no Docker.
+  # The ST test programs (LOADTEST, GDTEST, IOSTRESS) need Hatari and a TOS
+  # image and are not run here: tools/dev/check.sh runs them.
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout the code
+      uses: actions/checkout@v4
+
+    - name: Fetch EmuMD and the firmware's lwIP
+      run: |
+          git submodule update --init --depth 1 emu/emumd pico-sdk
+          git -C pico-sdk submodule update --init --depth 1 lib/lwip
+
+    - name: Install what the host build needs
+      run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt update
+          sudo DEBIAN_FRONTEND=noninteractive apt install -y build-essential pkg-config libslirp-dev libglib2.0-dev
+
+    - name: The CLI's unit tests
+      run: python3 -m unittest cli/test_sidecart.py
+
+    - name: The firmware's unit tests
+      run: python3 emu/tests/run.py
+
   build:
     runs-on: ubuntu-latest
     strategy:

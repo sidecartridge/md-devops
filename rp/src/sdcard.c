@@ -120,7 +120,12 @@ sdcard_status_t sdcard_initFilesystem(FATFS *fsPtr, const char *folderName) {
   // booted with no card has to keep retrying too, and that is the case where
   // the retry matters most.
   bootFsPtr = fsPtr;
-  snprintf(bootFolder, sizeof(bootFolder), "%s", folderName);
+  // A remount passes bootFolder itself, and snprintf from a buffer into the
+  // same buffer is undefined: newlib leaves the name as it is, glibc empties
+  // it, and with no folder name the remount is never tried again.
+  if (folderName != bootFolder) {
+    snprintf(bootFolder, sizeof(bootFolder), "%s", folderName);
+  }
 
   // Check the status of the sd card
   sdcard_status_t sdcardOk = sdcardInit();
