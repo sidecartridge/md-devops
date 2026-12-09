@@ -162,6 +162,15 @@ channel and card in `tools/dev/logs/emu/`. Like `smoke.py`, it tests the app its
 one other tool here that uses the app's HTTP API. Use it first for logic and the ST side; the
 device stays the sign-off.
 
+Two faults only showed with more than one plain run. A program run again under `[U]` crashed as it
+ended: give `--run PROG` three times. Runner commands sent while a program used files damaged them:
+`--run target/atarist/test/io-stress/dist/IOSTRESS.TOS --during "runner adv meminfo"` repeats that
+sidecart command while the program runs (`--run-timeout SECONDS` when that makes it slow).
+`EMU_CHECK_HATARI_ARGS` gives Hatari more options: `--parse FILE` runs debugger commands, and a
+breakpoint with `:trace :file` logs registers without stopping, which is how the write over the
+Runner's saved return address was found (`b ($3706).l ! ($3706).l :trace :quiet :file who.ini`).
+`--trace gemdos` cannot be used: Hatari takes the cartridge port for it.
+
 ## Other tools
 
 - `measure_builds.sh` builds each build type out of tree with `-fstack-usage` and

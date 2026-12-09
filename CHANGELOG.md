@@ -178,6 +178,10 @@ this one.
   The Runner's place on TOS's stack was where every program's interrupts
   land, and a timer interrupt inside the screen interrupt reached it. The
   Runner now keeps a stack of its own. Seen on TOS 1.04, 1.62 and 2.06.
+- **A Runner command sent while a program read or wrote files could damage
+  the file**: `runner adv meminfo` or `runner adv load` in the middle of a
+  write left the file a block short, and a read could return the wrong
+  block. Those commands now wait until GEMDRIVE has finished its call.
 - **`runner meminfo`** gave the address of TOS's ROM header as the running
   program's basepage. It now reports the real one.
 - **A `load` or `unload` that timed out** was still carried out later, when
