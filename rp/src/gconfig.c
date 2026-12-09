@@ -57,12 +57,10 @@ static SettingsContext gSettingsCtx;
 int gconfig_init(const char *currentAppName) {
   DPRINTF("Initializing settings\n");
 
-  // If we know the number of default entries in advance, we can use it
-  // uint16_t entriesCount = sizeof(defaultEntries) / sizeof(defaultEntries[0]);
-
-  // If we don't know the number of default entries in advance, we can use the
-  // max value of entries in the flash.
-  uint16_t entriesCount = CONFIG_BUFFER_SIZE / sizeof(SettingsConfigEntry);
+  // The number of entries in defaultEntries, as the Booster passes for the
+  // same list: settings_init copies that many from it. The sector's capacity
+  // (32) was passed here, and 12 entries were read from past the array.
+  uint16_t entriesCount = sizeof(defaultEntries) / sizeof(defaultEntries[0]);
 
   int err = settings_init(&gSettingsCtx, defaultEntries, entriesCount,
                           (uint32_t)((uintptr_t)&_global_config_flash_start - XIP_BASE),

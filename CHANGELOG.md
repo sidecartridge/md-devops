@@ -85,6 +85,9 @@ AUTO folder instead.
   GEMDRIVE's work there overwrote TOS's own variables. GEMDRIVE now does
   its work on a stack of its own, and a call it passes on to TOS reaches
   it with every register as the program left it.
+- **A call the Atari sent again**, because the cartridge's answer came
+  late, was carried out a second time while the program had already moved
+  on. The copy now gets the first answer and is not run again.
 
 ### GEMDRIVE stays inside its folder, and answers as TOS does
 
@@ -97,7 +100,18 @@ AUTO folder instead.
   handle that is not open and failing to delete a file all answered -1
   instead of the real GEMDOS code, so programs could not tell why.
 - **Searches end with ENMFIL (-49)**, as with TOS, and `NAME.*` and
-  `C:*.BIN` patterns find their files.
+  `C:*.BIN` patterns find their files. `NAME.*` also finds a file called
+  just `NAME`, as TOS's does.
+- **`Frename` on the GEMDRIVE drive could be passed to TOS**, and a rename
+  on another drive taken by GEMDRIVE, depending on what the program had
+  left in a register. It now goes by the name being renamed.
+- **`Dgetpath` for the current drive** gave GEMDRIVE's folder even when
+  another drive was current. It now answers only for GEMDRIVE's own drive.
+- **`Dsetpath` with a drive letter** sets that drive's folder. With
+  GEMDRIVE's drive current, `Dsetpath("A:\FOO")` changed GEMDRIVE's folder
+  instead of A:'s, and a folder on GEMDRIVE's drive set from another drive
+  never reached it. This is what TOS 4 and EmuTOS do; TOS 1.04 to 2.06
+  themselves look the folder up on the current drive whatever the letter.
 - **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
   `Ddelete("FILE.TXT")` deleted the file.
 - **Free space on a large card** showed as its size modulo 4 GB (a 32 GB
@@ -145,6 +159,10 @@ this one.
   relocation address, `_memtop` and the Runner's hook vector — only took
   effect from the next boot, so choosing `D:` and pressing `[G]` still
   gave GEMDRIVE `C:`. `[G]` and `[U]` now use what the menu shows.
+- **Keys reached programs with Shift and Caps Lock attached.** The setup
+  screen asked TOS for the shift keys' state with every key and left it
+  that way, so a game that checks for a key, such as Return, missed it with
+  Caps Lock on. TOS's own setting is put back on the way out of the menu.
 
 ### The Runner
 

@@ -631,6 +631,8 @@ while (running) {
 
 After dispatching, `chandler` writes the command's random-token reply into shared memory, so the m68k side can detect that the command was acknowledged.
 
+A command identical to the last one run, token included, is not run again: `chandler` answers it with the reply it gave the first time. This is what `send_sync`'s retry after a timeout looks like, because the token comes from the seed, and the seed only moves when the RP answers. Code that builds its own frames must take its token from `RANDOM_TOKEN_SEED` the same way; with a fixed token, two identical commands in a row run once.
+
 ##### sdcard.c
 
 This module is responsible for handling the micro SD card at low level (signal level) and also file system level. It uses the `no-OS-FatFS-SD-SDIO-SPI-RPi-Pico` library to control the micro SD card and implement the functionality.
