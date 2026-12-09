@@ -1256,10 +1256,10 @@ gemdrive_trap:
 	bls.s	.pexec_read_all
 	move.l	d0, d4
 .pexec_read_all:
-	move.l	d6, -(sp)
+	movem.l	d4/d6, -(sp)
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	bsr	.Fread_core
-	move.l	(sp)+, d6
+	movem.l	(sp)+, d4/d6
 	; Its result counts: a failed or short read was relocated and run.
 	tst.l	d0
 	bmi.s	.pexec_read_failed		; the read's own error
@@ -1270,16 +1270,9 @@ gemdrive_trap:
 	move.l	GEMDRIVE_EXEC_PD, a4		; the basepage (p_lowtpa)
 	bra	.pexec_free_exit
 .pexec_read_whole:
-	move.l	d0, -(sp)			; how much was read, for the fixups below
-
-	; Close the file.
-	move.l	GEMDRIVE_FOPEN_HANDLE, d3
-	send_sync CMD_FCLOSE_CALL, 2
-	move.l	(sp)+, d3			; the bytes read
-	move.l	GEMDRIVE_EXEC_PD, a4		; the basepage, should it have to go
-	move.w	GEMDRIVE_FCLOSE_STATUS, d0
-	ext.l	d0
-	bmi	.pexec_free_closed
+	move.l	d0, d3				; the bytes read
+	move.l	d4, d6
+	sub.l	d0, d6				; 0: as many as asked for, the file may go on
 
 	; An absolute program (ph_absflag) is loaded where it is and not relocated,
 	; as by TOS: relocating it changed its code.
@@ -1313,7 +1306,7 @@ gemdrive_trap:
 	move.b	(a5)+, d0
 	dbf	d2, .pexec_fixup_first
 	tst.l	d0
-	beq.s	.pexec_zero_bss_no_reloc
+	beq	.pexec_zero_bss_no_reloc
 	add.l	d0, a6
 	moveq	#0, d0
 .pexec_fixup_apply:
@@ -1322,9 +1315,9 @@ gemdrive_trap:
 	add.l	d1, (a6)
 .pexec_fixup_next:
 	cmp.l	d3, a5
-	bhs.s	.pexec_fixup_cut
+	bhs.s	.pexec_fixup_more
 	move.b	(a5)+, d0
-	beq.s	.pexec_zero_bss
+	beq	.pexec_zero_bss
 	cmp.b	#1, d0
 	bne.s	.pexec_fixup_skip_bump
 	add.w	#$fe, a6
@@ -1333,19 +1326,43 @@ gemdrive_trap:
 	add.w	d0, a6
 	bra.s	.pexec_fixup_apply
 
-; The table ran to the end of what was read with no end mark. Read up to the
-; top of the program's memory, it goes on in the file: no room. Otherwise the
-; file ended, or the table is longer than the 64 KB read after the symbols.
-.pexec_fixup_cut:
-	cmp.l	GEMDRIVE_EXEC_PD+4, d3		; p_hitpa
-	bne.s	.pexec_fixup_bad
+; The table goes on past what was read. The first read takes 64 KB after the
+; symbols, which holds nearly every table and little of the data a program
+; may keep after it; a longer table is read on from here, 64 KB at a time,
+; where it stopped (d3). It ends badly when the file ended with no end mark
+; (EPLFMT), or the program's memory did (ENSMEM).
+.pexec_fixup_more:
+	tst.l	d6
+	bne.s	.pexec_fixup_bad		; the last read was short: the file ended
+	move.l	GEMDRIVE_EXEC_PD+4, d6		; p_hitpa
+	sub.l	d3, d6				; the room left
+	bls.s	.pexec_fixup_no_room
+	cmp.l	#$10000, d6
+	bls.s	.pexec_fixup_read
+	move.l	#$10000, d6
+.pexec_fixup_read:
+	movem.l	d1/d3-d4/d6/a5-a6, -(sp)
+	move.l	d3, a4
+	move.l	d6, d4
+	move.l	GEMDRIVE_FOPEN_HANDLE, d3
+	bsr	.Fread_core
+	movem.l	(sp)+, d1/d3-d4/d6/a5-a6
+	tst.l	d0
+	bmi.s	.pexec_fixup_fail		; the read's own error
+	beq.s	.pexec_fixup_bad		; nothing more: no end mark
+	add.l	d0, d3
+	sub.l	d0, d6				; 0 again: the file may go on
+	moveq	#0, d0
+	bra.s	.pexec_fixup_next
+
+.pexec_fixup_no_room:
 	moveq	#GEMDOS_ENSMEM, d0
 	bra.s	.pexec_fixup_fail
 .pexec_fixup_bad:
 	moveq	#GEMDOS_EPLFMT, d0
 .pexec_fixup_fail:
 	move.l	GEMDRIVE_EXEC_PD, a4
-	bra	.pexec_free_closed
+	bra	.pexec_free_exit
 
 .pexec_zero_bss_no_reloc:
 ; Clearing the memory the program is about to be given
@@ -1356,7 +1373,14 @@ gemdrive_trap:
 ; clear the whole heap, so below GEMDOS $1500 so do we: the point is to hand a
 ; program the memory its TOS would have handed it.
 .pexec_zero_bss:
+	; Close the file: the program is in memory, whole.
+	move.l	GEMDRIVE_FOPEN_HANDLE, d3
+	send_sync CMD_FCLOSE_CALL, 2
 	move.l	GEMDRIVE_EXEC_PD, a4
+	move.w	GEMDRIVE_FCLOSE_STATUS, d0
+	ext.l	d0
+	bmi	.pexec_free_closed
+
 	move.l	24(a4), a5
 	move.l	28(a4), d5
 

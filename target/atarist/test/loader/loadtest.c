@@ -11,6 +11,10 @@
  *   appended   a program with 70,000 bytes after its fixup table (data a
  *              program keeps in its own file) runs: the loader has no use
  *              for them
+ *   big-text   a program with 90 KB of text (more than 64 KB) and a fixup at
+ *              its far end: the program checks that it was applied
+ *   big-table  a program whose fixup table is 70 KB long (more than 64 KB),
+ *              its last fixup past the 64 KB mark: the program checks it
  *   fix-cut    a fixup table that runs to the end of the file with no end
  *              mark is refused, not followed into what lies after it in
  *              memory. Refusing is GEMDRIVE's choice: what TOS's own loader
@@ -115,6 +119,72 @@ static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
   return 1;
 }
 
+/* A program that checks its own relocation. Its text is
+ *     movea.l #T,a0 / move.l (a0),d0 / sub.l #0,d0 / Pterm(d0)
+ * then zeros up to offset T, where a long holds $42. Three fixups: the T in
+ * the first instruction, the 0 in the third (it becomes the text base), and
+ * the long at T. Relocated right, d0 is (base + $42) - base, and the program
+ * ends with $42; with the fixup at T missed, it ends with something else.
+ * `dense` is 0 for a table that jumps to T with "skip 254" bytes, or the
+ * number of fixups, two bytes apart, laid over the zeros on the way: that
+ * many bytes of table, which is how the table gets longer than 64 KB. */
+static int make_big(const char *name, long dense) {
+  static unsigned char blk[1000];
+  unsigned char h[28], code[22];
+  long fd, i, n, t, left;
+  t = dense ? 24 + 2 * (dense - 1) + 4 : 90000L;
+  for (i = 0; i < 28; i++) h[i] = 0;
+  be16(h, 0x601A);
+  be32(h + 2, (unsigned long)t + 4);
+  be16(code, 0x207C);
+  be32(code + 2, (unsigned long)t);
+  be16(code + 6, 0x2010);
+  be16(code + 8, 0x90BC);
+  be32(code + 10, 0);
+  be16(code + 14, 0x3F00);
+  be32(code + 16, 0x3F3C004CUL);
+  be16(code + 20, 0x4E41);
+  fd = Fcreate(name, 0);
+  if (fd < 0) return 0;
+  Fwrite((short)fd, 28, h);
+  Fwrite((short)fd, 22, code);
+  for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 0;
+  for (left = t - 22; left > 0; left -= n) {
+    n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
+    Fwrite((short)fd, n, blk);
+  }
+  be32(blk, 0x42);
+  Fwrite((short)fd, 4, blk);
+  /* The table: the first fixup at 2, the next 8 further on, at 10. */
+  be32(blk, 2);
+  blk[4] = 8;
+  Fwrite((short)fd, 5, blk);
+  if (dense) {
+    blk[0] = 14; /* from 10 to 24, the first of the dense ones */
+    Fwrite((short)fd, 1, blk);
+    for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 2;
+    for (left = dense - 1; left > 0; left -= n) {
+      n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
+      Fwrite((short)fd, n, blk);
+    }
+    blk[0] = 4; /* from the last of them to T */
+    blk[1] = 0;
+    Fwrite((short)fd, 2, blk);
+  } else {
+    for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 1; /* 1: skip 254 */
+    left = (t - 10) / 254;
+    for (; left > 0; left -= n) {
+      n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
+      Fwrite((short)fd, n, blk);
+    }
+    blk[0] = (unsigned char)((t - 10) % 254);
+    blk[1] = 0;
+    Fwrite((short)fd, 2, blk);
+  }
+  Fclose((short)fd);
+  return 1;
+}
+
 static long run(const char *name) { return Pexec(0, name, "\0", 0); }
 
 int main(void) {
@@ -136,7 +206,8 @@ int main(void) {
       !make_prg("LT3.PRG", 0x2000, 0, 0, nofix, 4, 0) ||
       !make_prg("LT4.PRG", 10, 0x00F00000UL, 0, nofix, 4, 0) ||
       !make_prg("LT5.PRG", 10, 0, 0, nofix, 4, 70000L) ||
-      !make_prg("LT6.PRG", 10, 0, 0, fixcut, 8, 0)) {
+      !make_prg("LT6.PRG", 10, 0, 0, fixcut, 8, 0) ||
+      !make_big("LT7.PRG", 0) || !make_big("LT8.PRG", 70000L)) {
     out("FAIL cannot write the test programs\n");
     return 99;
   }
@@ -149,6 +220,10 @@ int main(void) {
   check("truncated", r < 0, "returned", r);
   r = run("LT5.PRG");
   check("appended", r == 0x42, "returned", r);
+  r = run("LT7.PRG");
+  check("big-text", r == 0x42, "returned", r);
+  r = run("LT8.PRG");
+  check("big-table", r == 0x42, "returned", r);
   r = run("LT6.PRG");
   check("fix-cut", r < 0, "returned", r);
   r = run("LT4.PRG");
@@ -169,6 +244,8 @@ int main(void) {
   Fdelete("LT4.PRG");
   Fdelete("LT5.PRG");
   Fdelete("LT6.PRG");
+  Fdelete("LT7.PRG");
+  Fdelete("LT8.PRG");
   out("LOADTEST: ");
   outnum(failures);
   out(" failed\n");

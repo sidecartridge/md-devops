@@ -56,6 +56,11 @@ AUTO folder instead.
   memory until the next boot. They now answer ENSMEM (-39) or EPLFMT (-66)
   and give the memory back. **Absolute programs** (marked not to be
   relocated) are no longer relocated, which broke their code.
+- **Programs with a very long relocation table** (more than 64 KB of it,
+  as some large programs have) were relocated wrongly: only the first
+  64 KB of the table was read, and the rest was taken from whatever was in
+  memory after it. The whole table is now read. One that is cut off, with
+  no end to it, is refused as a damaged program.
 - **On TOS 1.00 and 1.02, a program that starts another one** crashed the
   Atari as it ended, and each program started lost a little memory. The
   cartridge now keeps track of each program it starts, however deep.
