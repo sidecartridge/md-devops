@@ -124,6 +124,8 @@ The RP2040's 2 MB flash is sliced into named regions, and code is responsible fo
 | `ROM_IN_RAM` | `0x20030000` | 64 K | The cartridge window the ST sees at `$FA0000` |
 | `SCRATCH_X` / `SCRATCH_Y` | `0x20040000` / `0x20041000` | 4 K each | Core-local scratch |
 
+The cartridge-command DMA ring (`commRing`, 8 KB, `commemul.c`) is first in `RAM`, in its own `.comm_ring` section: the DMA wraps on its size, so it must start on an 8 KB boundary, and placed in `.bss` it went wherever `.data` ended, rounded up, so a few hundred bytes of RAM-resident code (`__not_in_flash_func`) could cost 8 KB of heap. The RAM vector table follows it at `0x20002000`.
+
 Core 0's stack is 16 KB at the top of `RAM` (`__StackTop = 0x20030000`), guarded by the MPU
 (`PICO_USE_STACK_GUARDS`), and the link fails if the heap floor and the stack would collide — three
 `ASSERT`s in `memmap_rp.ld`. Measured stack peak across the v1.1 work is about 3.3 KB.

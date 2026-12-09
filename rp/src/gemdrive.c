@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "sdcard.h"
 #include "aconfig.h"
@@ -171,6 +172,8 @@ static void __not_in_flash_func(writeAppFreeBytesSwapped)(uint32_t offsetFromApp
   CHANGE_ENDIANESS_BLOCK16(dst, length & ~1);
 }
 
+static void __not_in_flash_func(publishDefaultPath)(void);
+
 // ---------------------------------------------------------------------------
 // Path translation: Atari "C:\FOO\BAR.PRG" → SD "/devops/FOO/BAR.PRG"
 // ---------------------------------------------------------------------------
@@ -217,8 +220,11 @@ static void __not_in_flash_func(normalizeEmulatedPath)(char *path,
 
 static void findGemdos83Name(const char *atariPath, char *out, size_t outSize);
 
-static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, char *out,
+// Returns false when the path did not fit, joined with the current folder:
+// cutting it would act on another, shorter name. Callers answer EPTHNF (-34).
+static bool __not_in_flash_func(getLocalFullPathname)(const char *atariPath, char *out,
                                  size_t outSize) {
+  bool fits = true;
   const char *folder =
       aconfigString(ACONFIG_PARAM_GEMDRIVE_FOLDER, "/devops");
 
@@ -228,15 +234,18 @@ static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, cha
                             ? atariPath + 2
                             : atariPath;
   char onDrive[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
+  int n;
   if (working[0] == '\\' || working[0] == '/' || working != atariPath) {
-    snprintf(onDrive, sizeof(onDrive), "/%s", working);
+    n = snprintf(onDrive, sizeof(onDrive), "/%s", working);
   } else {
     const char *dpath = (dpathStr[1] == ':') ? dpathStr + 2 : dpathStr;
-    snprintf(onDrive, sizeof(onDrive), "/%s/%s", dpath, working);
+    n = snprintf(onDrive, sizeof(onDrive), "/%s/%s", dpath, working);
   }
+  if (n < 0 || (size_t)n >= sizeof(onDrive)) fits = false;
   normalizeEmulatedPath(onDrive, sizeof(onDrive));
 
-  snprintf(out, outSize, "%s/%s", folder, onDrive);
+  n = snprintf(out, outSize, "%s/%s", folder, onDrive);
+  if (n < 0 || (size_t)n >= outSize) fits = false;
 
   // Convert backslashes to forward slashes (sdcard_back2ForwardSlash).
   for (char *p = out; *p; p++) {
@@ -262,6 +271,7 @@ static void __not_in_flash_func(getLocalFullPathname)(const char *atariPath, cha
   *write = '\0';
 
   findGemdos83Name(atariPath, out, outSize);
+  return fits;
 }
 
 // GEMDOS reads each part of a name as 8.3 - 8 characters before the dot, 3
@@ -304,7 +314,7 @@ static __noinline void findGemdos83Name(const char *atariPath, char *out,
       (cutAtari[0] != '\0' && cutAtari[1] == ':') ? cutAtari + 2 : cutAtari;
   if (!cutGemdos83(name)) return;
   char cutPath[GEMDRIVE_DEFAULT_PATH_LEN + 64];
-  getLocalFullPathname(cutAtari, cutPath, sizeof(cutPath));
+  (void)getLocalFullPathname(cutAtari, cutPath, sizeof(cutPath));
   if (f_stat(out, NULL) != FR_OK && f_stat(cutPath, NULL) == FR_OK) {
     DPRINTF("GEMDRIVE: not on the card: %s. As 8.3: %s\n", out, cutPath);
     snprintf(out, outSize, "%s", cutPath);
@@ -547,8 +557,7 @@ static void __not_in_flash_func(handleSaveVectors)(uint16_t *payload) {
   gemdriveVectors.old_vector = oldVec;
   gemdriveVectors.old_vector_cell = cellAddr;
   gemdriveVectors.installed = true;
-  writeAppFreeBytes(GEMDRIVE_DEFAULT_PATH_OFFSET, dpathStr,
-                    strlen(dpathStr) + 1);
+  publishDefaultPath();
 
   DPRINTF(
       "GEMDRIVE SAVE_VECTORS: trap #1 hook installed, old vector=0x%08lX, "
@@ -575,8 +584,7 @@ static void __not_in_flash_func(handleResetGem)(void) {
   gemdriveVectors.old_vector = 0;
   gemdriveVectors.old_vector_cell = 0;
   strcpy(dpathStr, "\\");
-  writeAppFreeBytes(GEMDRIVE_DEFAULT_PATH_OFFSET, dpathStr,
-                    strlen(dpathStr) + 1);
+  publishDefaultPath();
   DPRINTF("GEMDRIVE RESET_GEM: cleared file/DTA state.\n");
 }
 
@@ -640,6 +648,12 @@ static void __not_in_flash_func(handleDsetpathCall)(uint16_t *payload) {
   char incoming[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
   COPY_AND_CHANGE_ENDIANESS_BLOCK16(payload, incoming,
                                     GEMDRIVE_DEFAULT_PATH_LEN);
+  // No NUL in the buffer: a path too long for it. The copies below read up to
+  // a NUL, past the end of `incoming`.
+  if (memchr(incoming, '\0', sizeof(incoming)) == NULL) {
+    writeAppFreeWord(GEMDRIVE_SET_DPATH_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF
+    return;
+  }
 
   // Strip drive prefix if any.
   char path[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
@@ -651,16 +665,22 @@ static void __not_in_flash_func(handleDsetpathCall)(uint16_t *payload) {
 
   // Resolve to a candidate dpathStr (TOS-side), and to the SD path.
   char newDpath[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
+  int joined;
   if (path[0] == '\\' || path[0] == '/') {
     // Absolute → replace dpathStr.
-    snprintf(newDpath, sizeof(newDpath), "%s", path);
+    joined = snprintf(newDpath, sizeof(newDpath), "%s", path);
   } else {
     // Relative → concatenate.
     size_t curLen = strlen(dpathStr);
     bool needSep = (curLen == 0) || (dpathStr[curLen - 1] != '\\' &&
                                      dpathStr[curLen - 1] != '/');
-    snprintf(newDpath, sizeof(newDpath), "%s%s%s", dpathStr,
-             needSep ? "\\" : "", path);
+    joined = snprintf(newDpath, sizeof(newDpath), "%s%s%s", dpathStr,
+                      needSep ? "\\" : "", path);
+  }
+  // Too long with the current folder in front: refused, not cut to another.
+  if (joined < 0 || (size_t)joined >= sizeof(newDpath)) {
+    writeAppFreeWord(GEMDRIVE_SET_DPATH_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF
+    return;
   }
 
   // ".." stops at the drive's root: the path never leaves the folder.
@@ -699,7 +719,7 @@ static void __not_in_flash_func(handleDsetpathCall)(uint16_t *payload) {
 }
 
 // Forward declarations: definitions live further down.
-static void __not_in_flash_func(readPayloadAtariPath)(uint16_t *payload, char *out, size_t outSize);
+static bool __not_in_flash_func(readPayloadAtariPath)(uint16_t *payload, char *out, size_t outSize);
 static void __not_in_flash_func(normalizeShort83)(const char *src, char out[14]);
 static uint8_t __not_in_flash_func(attribsStToFat)(uint8_t stAttribs);
 
@@ -785,9 +805,15 @@ static void __not_in_flash_func(handleDcreateCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);  // skip d4
   TPROTO_NEXT32_PAYLOAD_PTR(payload);  // skip d5
   char atari[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
-  readPayloadAtariPath(payload, atari, sizeof(atari));
+  if (!readPayloadAtariPath(payload, atari, sizeof(atari))) {
+    writeAppFreeWord(GEMDRIVE_DCREATE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(atari, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atari, sdPath, sizeof(sdPath))) {
+    writeAppFreeWord(GEMDRIVE_DCREATE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   FRESULT res = f_mkdir(sdPath);
   sdcard_noteResult(res);
   uint16_t status =
@@ -804,9 +830,15 @@ static void __not_in_flash_func(handleDdeleteCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   char atari[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
-  readPayloadAtariPath(payload, atari, sizeof(atari));
+  if (!readPayloadAtariPath(payload, atari, sizeof(atari))) {
+    writeAppFreeWord(GEMDRIVE_DDELETE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(atari, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atari, sdPath, sizeof(sdPath))) {
+    writeAppFreeWord(GEMDRIVE_DDELETE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   // f_unlink removes files too: Ddelete must only remove a folder, as
   // md-drives-emulator checks, or Ddelete("FILE.TXT") deleted the file.
   FILINFO info;
@@ -840,9 +872,15 @@ static void __not_in_flash_func(handleFcreateCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   char atari[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
-  readPayloadAtariPath(payload, atari, sizeof(atari));
+  if (!readPayloadAtariPath(payload, atari, sizeof(atari))) {
+    writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(atari, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atari, sdPath, sizeof(sdPath))) {
+    writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
 
   int slotIdx = allocFileSlot();
   if (slotIdx < 0) {
@@ -882,14 +920,30 @@ static void __not_in_flash_func(handleFcreateCall)(uint16_t *payload) {
   writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, (uint16_t)handle);
 }
 
+// Whether a GEMDRIVE handle has this file open (sdPath as the open made it).
+static bool __not_in_flash_func(fileIsOpen)(const char *sdPath) {
+  for (int i = 0; i < GEMDRIVE_MAX_OPEN_FILES; i++) {
+    if (fileTable[i].inUse && strcasecmp(fileTable[i].path, sdPath) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void __not_in_flash_func(handleFdeleteCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   char atari[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
-  readPayloadAtariPath(payload, atari, sizeof(atari));
+  if (!readPayloadAtariPath(payload, atari, sizeof(atari))) {
+    writeAppFreeWord(GEMDRIVE_FDELETE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(atari, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atari, sdPath, sizeof(sdPath))) {
+    writeAppFreeWord(GEMDRIVE_FDELETE_STATUS_OFFSET, (uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   // f_unlink removes empty folders too: Fdelete must only remove a file.
   // TOS looks the name up as a plain file (xunlink in fsopnclo.c), so a
   // folder, a missing file and a missing folder all answer EFILNF (-33);
@@ -898,6 +952,11 @@ static void __not_in_flash_func(handleFdeleteCall)(uint16_t *payload) {
   FRESULT res = f_stat(sdPath, &info);
   if (res == FR_OK && (info.fattrib & AM_DIR)) {
     res = FR_NO_FILE;
+  } else if (res == FR_OK && fileIsOpen(sdPath)) {
+    // Open through GEMDRIVE: refused, as md-drives-emulator does, before
+    // FatFs is asked. Its lock table says the same on the device, but not
+    // every FatFs keeps one.
+    res = FR_LOCKED;
   } else if (res == FR_OK) {
     res = f_unlink(sdPath);
   }
@@ -907,7 +966,9 @@ static void __not_in_flash_func(handleFdeleteCall)(uint16_t *payload) {
     status = 0;
   } else if (res == FR_NO_FILE || res == FR_NO_PATH) {
     status = (uint32_t)-33;  // EFILNF
-  } else if (res == FR_DENIED) {
+  } else if (res == FR_DENIED || res == FR_LOCKED) {
+    // Open (FR_LOCKED): TOS deletes it and leaves the handle reading freed
+    // clusters; GEMDRIVE refuses, as md-drives-emulator does. It was -65.
     status = (uint32_t)-36;
   } else if (res == FR_NOT_ENOUGH_CORE) {
     status = (uint32_t)-39;  // ENSMEM
@@ -927,9 +988,15 @@ static void __not_in_flash_func(handleFattribCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
   char atari[GEMDRIVE_DEFAULT_PATH_LEN] = {0};
-  readPayloadAtariPath(payload, atari, sizeof(atari));
+  if (!readPayloadAtariPath(payload, atari, sizeof(atari))) {
+    writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET, (uint32_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   char sdPath[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(atari, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atari, sdPath, sizeof(sdPath))) {
+    writeAppFreeLong(GEMDRIVE_FATTRIB_STATUS_OFFSET, (uint32_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
 
   FILINFO info;
   FRESULT res = f_stat(sdPath, &info);
@@ -970,18 +1037,40 @@ static void __not_in_flash_func(handleFrenameCall)(uint16_t *payload) {
   char dstAtari[128] = {0};
   COPY_AND_CHANGE_ENDIANESS_BLOCK16(payload, srcAtari, 128);
   COPY_AND_CHANGE_ENDIANESS_BLOCK16(payload + 64, dstAtari, 128);
-  srcAtari[127] = '\0';
-  dstAtari[127] = '\0';
+  // The m68k copies 128 bytes of each name: no NUL in them is a name longer
+  // than that, refused rather than cut to another.
+  if (memchr(srcAtari, '\0', sizeof(srcAtari)) == NULL ||
+      memchr(dstAtari, '\0', sizeof(dstAtari)) == NULL) {
+    writeAppFreeLong(GEMDRIVE_FRENAME_STATUS_OFFSET, (uint32_t)-34);  // EPTHNF
+    return;
+  }
 
   char srcSd[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
   char dstSd[GEMDRIVE_DEFAULT_PATH_LEN + 64] = {0};
-  getLocalFullPathname(srcAtari, srcSd, sizeof(srcSd));
-  getLocalFullPathname(dstAtari, dstSd, sizeof(dstSd));
+  if (!getLocalFullPathname(srcAtari, srcSd, sizeof(srcSd)) ||
+      !getLocalFullPathname(dstAtari, dstSd, sizeof(dstSd))) {
+    writeAppFreeLong(GEMDRIVE_FRENAME_STATUS_OFFSET, (uint32_t)-34);  // EPTHNF
+    return;
+  }
 
-  FRESULT res = f_rename(srcSd, dstSd);
+  // A new name on another drive is ENSAME (-48) on every TOS, once the source
+  // is found to exist (a missing one is EFILNF first). The drive letter was
+  // dropped with the rest of the path, and the file renamed inside this
+  // folder.
+  FRESULT res;
+  bool otherDrive = dstAtari[0] != '\0' && dstAtari[1] == ':' &&
+                    toupper((unsigned char)dstAtari[0]) != resolveDriveLetter();
+  if (otherDrive) {
+    FILINFO info;
+    res = f_stat(srcSd, &info);
+  } else {
+    res = f_rename(srcSd, dstSd);
+  }
   sdcard_noteResult(res);
   uint32_t status;
-  if (res == FR_OK) {
+  if (res == FR_OK && otherDrive) {
+    status = (uint32_t)-48;  // ENSAME
+  } else if (res == FR_OK) {
     status = 0;
   } else if (res == FR_NO_FILE || res == FR_NO_PATH) {
     status = (uint32_t)-33;
@@ -1142,7 +1231,12 @@ static void __not_in_flash_func(handleWriteBuffCall)(uint16_t *payload) {
   writeAppFreeLong(GEMDRIVE_WRITE_BYTES_OFFSET, (uint32_t)bw);
 }
 
-static void __not_in_flash_func(handleDgetpathCall)(void) {
+static void __not_in_flash_func(handleDgetpathCall)(void) { publishDefaultPath(); }
+
+// The current path, where the m68k's Dgetpath copies it from. Every writer
+// goes through here: two wrote it unswapped, which only went unnoticed
+// because Dgetpath rewrote it before the ST read it.
+static void __not_in_flash_func(publishDefaultPath)(void) {
   size_t len = strlen(dpathStr);
   if (len >= GEMDRIVE_DEFAULT_PATH_LEN) len = GEMDRIVE_DEFAULT_PATH_LEN - 1;
   // The m68k copies the path out of a window it reads as big-endian words,
@@ -1161,17 +1255,17 @@ static void __not_in_flash_func(handleDgetpathCall)(void) {
 // with every pair swapped (e.g. "DESKTOP.INF" → "EDKSOT.PNI"). Use the
 // shared CHANGE_ENDIANESS helper to undo that, matching what
 // md-drives-emulator's getLocalFullPathname does.
-static void __not_in_flash_func(readPayloadAtariPath)(uint16_t *payload, char *out,
+// Copies the path the ST sent into out, NUL-terminated. Returns false when
+// its NUL did not fit: the name is longer than out holds, and cutting it
+// would act on another, shorter name. Callers answer EPTHNF (-34) then.
+static bool __not_in_flash_func(readPayloadAtariPath)(uint16_t *payload, char *out,
                                  size_t outSize) {
-  if (outSize == 0) return;
+  if (outSize == 0) return false;
   size_t copy = outSize - 1;
   if (copy & 1) copy &= ~(size_t)1;  // round down to even for word swap
   COPY_AND_CHANGE_ENDIANESS_BLOCK16(payload, out, copy);
   out[copy] = '\0';
-  // Truncate at the NUL the m68k put in the buffer.
-  for (size_t i = 0; i < copy; i++) {
-    if (out[i] == '\0') return;
-  }
+  return memchr(out, '\0', copy) != NULL;
 }
 
 static void __not_in_flash_func(handleFopenCall)(uint16_t *payload) {
@@ -1188,19 +1282,28 @@ static void __not_in_flash_func(handleFopenCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);  // skip d6
 
   char atariPath[256] = {0};
-  readPayloadAtariPath(payload, atariPath, sizeof(atariPath));
+  if (!readPayloadAtariPath(payload, atariPath, sizeof(atariPath))) {
+    writeAppFreeLong(GEMDRIVE_FOPEN_HANDLE_OFFSET, (uint32_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
 
   char sdPath[384] = {0};
-  getLocalFullPathname(atariPath, sdPath, sizeof(sdPath));
+  if (!getLocalFullPathname(atariPath, sdPath, sizeof(sdPath))) {
+    writeAppFreeLong(GEMDRIVE_FOPEN_HANDLE_OFFSET, (uint32_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
 
   // honour the GEMDOS open mode now that Fwrite is wired up.
-  // 0 = read, 1 = write, 2 = read+write.
+  // 0 = read, 1 = write, 2 = read+write, by the low two bits: TOS refuses no
+  // mode (sharing bits, $40 and up, are ignored), and 3 opened read-only
+  // here, so the program's writes failed.
   BYTE faMode = FA_READ;
-  switch (mode & 0xFFFF) {
+  switch (mode & 3u) {
     case 1:
       faMode = FA_WRITE;
       break;
     case 2:
+    case 3:
       faMode = FA_READ | FA_WRITE;
       break;
     default:
@@ -1577,7 +1680,10 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
   TPROTO_NEXT32_PAYLOAD_PTR(payload);
 
   char atariSpec[192] = {0};
-  readPayloadAtariPath(payload, atariSpec, sizeof(atariSpec));
+  if (!readPayloadAtariPath(payload, atariSpec, sizeof(atariSpec))) {
+    clearDtaFound((uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
   DPRINTF("GEMDRIVE Fsfirst: dtaAddr=0x%08lX attribs=0x%lX spec='%s'\n",
           (unsigned long)dtaAddr, (unsigned long)attribs, atariSpec);
 
@@ -1587,7 +1693,10 @@ static void __not_in_flash_func(handleFsfirstCall)(uint16_t *payload) {
                                       pattern, sizeof(pattern));
 
   char sdDir[256] = {0};
-  getLocalFullPathname(atariDir[0] ? atariDir : "", sdDir, sizeof(sdDir));
+  if (!getLocalFullPathname(atariDir[0] ? atariDir : "", sdDir, sizeof(sdDir))) {
+    clearDtaFound((uint16_t)-34);  // EPTHNF: too long, not cut
+    return;
+  }
 
   size_t dirLen = strlen(sdDir);
   while (dirLen > 1 && (sdDir[dirLen - 1] == '/' || sdDir[dirLen - 1] == '\\')) {

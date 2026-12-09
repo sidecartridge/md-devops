@@ -89,7 +89,7 @@ int gconfig_init(const char *currentAppName) {
       DPRINTF(
           "The current app (%s) is not the same as the one in the settings "
           "(%s)\n",
-          currentAppName, entry->value);
+          currentAppName, (entry != NULL) ? entry->value : "none");
       return GCONFIG_MISMATCHED_APP;
     }
   } else {

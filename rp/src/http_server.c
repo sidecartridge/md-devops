@@ -2852,9 +2852,9 @@ static void handle_debug_log(http_conn_t *c) {
   }
   tcp_output(c->pcb);
 
-  // HEAD: emit the chunked terminator and close.
+  // HEAD: the headers and nothing else. Not even the chunked terminator,
+  // which is part of a body a HEAD answer must not have.
   if (c->is_head) {
-    (void)stream_send_terminator(c);
     conn_close(c);
     return;
   }
@@ -3039,6 +3039,12 @@ static void handle_runner_meminfo(http_conn_t *c) {
   if (!runner_require_active(c)) return;
   if (!runner_require_not_restarting(c)) return;
   if (!runner_require_idle(c)) return;
+  // HEAD asks whether the answer is there, not for the ST to be stopped and
+  // asked: no round trip.
+  if (c->is_head) {
+    write_response(c, 200, "OK", "application/json", NULL, 0);
+    return;
+  }
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerMeminfoSubmit(now_ms, true);
@@ -3560,9 +3566,9 @@ static void handle_files_list(http_conn_t *c) {
     return;
   }
 
-  // HEAD: emit the chunked terminator and close.
+  // HEAD: the headers and nothing else. Not even the chunked terminator,
+  // which is part of a body a HEAD answer must not have.
   if (c->is_head) {
-    (void)stream_send_terminator(c);
     conn_close(c);
     return;
   }
@@ -4242,6 +4248,14 @@ static void upload_finish_ok(http_conn_t *c) {
 // itself and the caller should just return.
 static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
                                     size_t body_off, size_t leftover) {
+  // A streaming PUT is dispatched before route(), so it makes route()'s
+  // no-card check itself: without a card it went on to f_stat and answered
+  // whatever that failed with.
+  if (!sdcard_isMounted()) {
+    write_no_card(c);
+    return false;
+  }
+
   // Single-streamer lock.
   if (g_body_stream_busy) {
     write_error(c, 503, "Service Unavailable", "busy",
@@ -4989,6 +5003,12 @@ static void write_fs_error(http_conn_t *c, FRESULT fr, const char *message) {
   // worth retrying rather than a disk fault.
   if (fr == FR_TOO_MANY_OPEN_FILES) {
     write_error(c, 503, "Service Unavailable", "too_many_open_files", message);
+    return;
+  }
+  // The file is open, on the ST or by another request: nothing is wrong with
+  // the card, and the same request may work once it is closed.
+  if (fr == FR_LOCKED) {
+    write_error(c, 409, "Conflict", "conflict", message);
     return;
   }
   write_error(c, 500, "Internal Server Error", "disk_error", message);

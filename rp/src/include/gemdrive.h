@@ -140,6 +140,11 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 #define GEMDRIVE_DTA_EXIST_OFFSET 0x152C        // 4 bytes
 #define GEMDRIVE_DTA_RELEASE_OFFSET 0x1530      // 4 bytes
 #define GEMDRIVE_EXEC_PD_OFFSET 0x1534          // 256 bytes (basepage)
+// The three Fdatime fields lie inside EXEC_PD ($1620-$162B of $1534-$1633),
+// on the basepage's command line ($EC-$F7). Harmless: the m68k reads only the
+// basepage's first 32 bytes back from here (the TPA, text, data and BSS
+// fields), which Fdatime never reaches. Moving them would change a layout
+// gemdrive.s mirrors, for nothing.
 #define GEMDRIVE_FDATETIME_DATE_OFFSET 0x1620   // 4 bytes (DOS date)
 #define GEMDRIVE_FDATETIME_TIME_OFFSET 0x1624   // 4 bytes (DOS time)
 #define GEMDRIVE_FDATETIME_STATUS_OFFSET 0x1628 // 4 bytes
@@ -150,10 +155,6 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 // handle without asking the RP.
 #define GEMDRIVE_FORCED_OFFSET 0x1638           // 6 x 8 bytes
 #define GEMDRIVE_FORCED_COUNT 6
-
-// Shared variable for the PE_GO restoration trampoline (TOS 1.00/1.02
-// hack — see source's gemdrive.s for the rationale).
-#define GEMDRIVE_SVAR_PEXEC_RESTORE 16
 
 // File-handle window. Anything ≥ FIRST_FD belongs to GEMDRIVE; below
 // passes through to the original GEMDOS handler. Published in shared
@@ -174,11 +175,13 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 // 16 KB total the layout is:
 //
 //   screen_base − 16 KB ($4000)  GEMDRIVE_BLOB  (5 KB)
-//   screen_base − 11 KB ($2C00)  end of GEMDRIVE_BLOB
-//   screen_base − 10 KB ($2800)  RUNNER_BLOB    (3 KB) — $400 slack above
-//   screen_base −  7 KB ($1C00)  end of RUNNER_BLOB
-//   screen_base −  7 KB .. screen_base — GEMDRIVE's own stack, growing down
-//                                        from screen_base (gemdrive.s)
+//   screen_base − 11 KB ($2C00)  end of GEMDRIVE_BLOB; $400 gap, whose last
+//                                word is the Runner's hold byte (runner.s)
+//   screen_base − 10 KB ($2800)  RUNNER_BLOB    (3 KB)
+//   screen_base −  7 KB ($1C00)  end of RUNNER_BLOB; the [U] Runner's own
+//                                stack, growing down from screen_base − 4 KB
+//   screen_base −  4 KB ($1000) .. screen_base — GEMDRIVE's own stack,
+//                                growing down from screen_base (gemdrive.s)
 //
 // User-facing label in the setup menu is "auto (screen-16KB)".
 #define GEMDRIVE_DEFAULT_OFFSET_BYTES 0x4000
