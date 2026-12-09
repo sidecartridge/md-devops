@@ -160,6 +160,10 @@ RUNNER_ADV_LOAD_BUF		equ (APP_FREE_ADDR + RUNNER_ADV_LOAD_BUF_OFFSET)
 RUNNER_BLOB_CART_ADDR		equ (ROM4_ADDR + $1C00)		; cartridge source
 RUNNER_BLOB_SIZE_BYTES		equ $C00			; matches devops.ld slot
 RUNNER_ABOVE_GEMDRIVE_OFFSET	equ $1800			; gemdrive_blob_size ($1400) + $400 slack
+; The top of the foreground Runner's own stack, as an offset in that
+; region: 3 KB of stack above the Runner blob ($2400), and 4 KB left
+; above it for GEMDRIVE's stack, which starts at the region's top.
+RUNNER_STACK_TOP_OFFSET		equ $3000
 _memtop				equ $436
 
 ; Advanced Runner command range. Reuses the existing sentinel; the
@@ -335,6 +339,15 @@ runner_post_reloc:
 	bne.s	.foreground
 	rts
 .foreground:
+	; From here the Runner never returns to TOS's boot code, and it
+	; leaves TOS's boot stack for one of its own. That stack is the one
+	; TOS gives every program for its interrupts and traps, from its top
+	; down, and the Runner's frame sat 88 bytes under that top: when the
+	; Runner started a program, TOS kept the Runner's registers and return
+	; address there, and a 200 Hz timer interrupt taken inside the VBL
+	; handler while the program ran (132 bytes deep) wrote over them. The
+	; ST then crashed as the program ended, mostly on a 2nd or 3rd run.
+	lea	runner_entry+(RUNNER_STACK_TOP_OFFSET-RUNNER_ABOVE_GEMDRIVE_OFFSET)(pc), sp
 
 	; --- Known cwd baseline. Whether we landed here from a cold boot,
 	; a runner reset, or the [U] menu pick, force the current drive

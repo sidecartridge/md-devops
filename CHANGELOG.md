@@ -173,6 +173,11 @@ this one.
   DEVOPS.ACC turns the cache off while it talks to the cartridge, for a
   desktop set up to run fast. A program the accessory starts still gets
   the desktop's cache.
+- **Running a program again under `[U]` could crash the Atari as it ended**,
+  mostly a program that read or wrote files, on its second or third run.
+  The Runner's place on TOS's stack was where every program's interrupts
+  land, and a timer interrupt inside the screen interrupt reached it. The
+  Runner now keeps a stack of its own. Seen on TOS 1.04, 1.62 and 2.06.
 - **`runner meminfo`** gave the address of TOS's ROM header as the running
   program's basepage. It now reports the real one.
 - **A `load` or `unload` that timed out** was still carried out later, when
