@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+#
+# check.sh: everything that can be checked on this computer, with one exit
+# code. Run it before a merge.
+#
+#   1. cli/test_sidecart.py    the host CLI's unit tests
+#   2. emu/tests/run.py        the firmware's unit tests, built for this computer
+#   3. tools/dev/emu_check.py  the ST's test programs in EmuMD: LOADTEST and
+#                              GDTEST on an ST, an STE and a Mega STE under
+#                              [U] and [G], and on TOS 1.00 and 1.02; IOSTRESS
+#                              with a Runner command repeated beside it
+#
+# 3 rebuilds the cartridge and the test programs first (stcmd, so Docker), and
+# needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about half an
+# hour; 1 and 2 take about a minute. Like every build of the cartridge, it
+# leaves rp/src/include/target_firmware.h with a new build time in it.
+#
+# Usage:  tools/dev/check.sh [--quick]      --quick: 1 and 2 only
+#
+# The exit code is the number of steps that failed. What it cannot check is
+# the device's own: the bus, timing, USB, the radio, the SD card's hardware.
+
+set -uo pipefail
+
+DEV="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$DEV/../.." && pwd)"
+cd "$ROOT"
+
+quick=0
+case "${1:-}" in
+  --quick) quick=1 ;;
+  "") ;;
+  *) echo "usage: tools/dev/check.sh [--quick]" >&2; exit 64 ;;
+esac
+
+failed=()
+step() {
+  local name="$1"
+  shift
+  echo
+  echo "== $name"
+  if "$@"; then
+    echo "-- ok: $name"
+  else
+    echo "-- FAILED: $name"
+    failed+=("$name")
+  fi
+}
+
+emu() { python3 "$DEV/emu_check.py" --no-build --run-timeout 300 "$@"; }
+
+step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
+
+if [ "$quick" -eq 0 ]; then
+  # First, so the firmware the next steps build carries this cartridge.
+  step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
+  for t in gemdos-io loader io-stress; do
+    step "test program: $t" "target/atarist/test/$t/build.sh"
+  done
+fi
+
+step "firmware unit tests" python3 emu/tests/run.py
+
+if [ "$quick" -eq 0 ]; then
+  G=target/atarist/test/gemdos-io/dist/GDTEST.TOS
+  L=target/atarist/test/loader/dist/LOADTEST.TOS
+  I=target/atarist/test/io-stress/dist/IOSTRESS.TOS
+  # Each program more than once: some faults need a second or third launch.
+  step "ST, STE, Mega STE under [U]" \
+    emu --machine all --run "$L@0" --run "$G@0" --run "$G@0" --run "$G@0" --reset warm
+  step "ST, STE, Mega STE under [G]" \
+    emu --machine all --mode g --run "$L@0" --run "$G@0"
+  step "TOS 1.00" emu --machine st100 --run "$L@0" --run "$L@0" --run "$G@0"
+  step "TOS 1.02" emu --machine st102 --run "$L@0" --run "$L@0" --run "$G@0"
+  step "IOSTRESS beside a Runner command" \
+    emu --machine all --run "$I@0" --during "runner adv meminfo" \
+        --run-timeout 500 --timeout 1000
+fi
+
+echo
+if [ "${#failed[@]}" -eq 0 ]; then
+  echo "check.sh: all passed"
+else
+  echo "check.sh: ${#failed[@]} failed:"
+  printf '  %s\n' "${failed[@]}"
+fi
+exit "${#failed[@]}"
