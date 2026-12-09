@@ -252,6 +252,7 @@ detect_emulated_drive_letter	macro
 		cmp.b	#':', 1(a4)
 		bne.s	.\@check_current
 		move.b	(a4), d0
+		and.b	#$DF, d0		; "c:" is C: too, as for TOS
 		cmp.b	(SHARED_VARIABLES+3+(SHARED_VAR_DRIVE_LETTER*4)), d0
 		bne	.exec_old_handler
 		bra.s	.\@done
@@ -936,7 +937,12 @@ gemdrive_trap:
 
 	detect_emulated_file_handler
 
+	; A negative count reads nothing and is answered back, as by TOS 1.04 to
+	; 2.06: taken as a size, it copied up to 4 KB into the caller's buffer.
+	move.l	d4, d0
+	bmi.s	.Fread_done
 	bsr	.Fread_core
+.Fread_done:
 	return_rte
 
 ; ====================================================================
@@ -1465,6 +1471,7 @@ gemdrive_trap:
 	cmp.b	#':', 1(a4)
 	bne.s	.Fsfirst_check_current
 	move.b	(a4), d0
+	and.b	#$DF, d0			; "c:" is C: too, as for TOS
 	cmp.b	(SHARED_VARIABLES+3+(SHARED_VAR_DRIVE_LETTER*4)), d0
 	bne	.exec_old_handler
 	bra.s	.Fsfirst_get_dta

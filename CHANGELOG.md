@@ -124,6 +124,13 @@ AUTO folder instead.
   themselves look the folder up on the current drive whatever the letter.
 - **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
   `Ddelete("FILE.TXT")` deleted the file.
+- **More answers as TOS gives them:** a drive letter in lowercase
+  (`c:\FILE`) reaches GEMDRIVE as `C:` does; a file with none of its
+  attribute bits set (as some PC tools leave them) and hidden files show
+  in listings, and folders only when asked for; opening a read-only file
+  for writing, or creating over it, answers EACCDN (-36); and an `Fread`
+  with a negative count reads nothing, where it copied up to 4 KB into the
+  program's buffer.
 - **Renaming a file to another drive** renamed it inside the GEMDRIVE
   folder instead; it now answers ENSAME (-48), as TOS does. **`Fopen`
   with mode 3** opened read-only, so the program's writes failed; it now
