@@ -115,6 +115,9 @@ PRG_MAGIC_NUMBER	equ $601A
 
 ; --- GEMDOS error codes ---
 GEMDOS_EPLFMT		equ -66	; Invalid program load format
+GEMDOS_ENSMEM		equ -39	; Insufficient memory
+PRG_ABSFLAG		equ 26	; in the header: non-zero, the program is not relocated
+BASEPAGE_ENV		equ $2C	; p_env, the environment Pexec mode 5 copied
 GEMDOS_EIO_READ		equ -93
 GEMDOS_EIO_WRITE	equ -92
 
@@ -382,14 +385,6 @@ write_seq:
 gemdos_version:
 	dc.w	0
 
-; pexec_restore — where a PE_GO on TOS 1.00 and 1.02 returns to once
-; .pexec_mshrink_exit has released the child's memory: the PC of the
-; caller's Pexec frame. A cell in the blob rather than in the cartridge
-; window, which only the RP writes.
-	cnop	0,4
-pexec_restore:
-	dc.l	0
-	even
 
 ; ====================================================================
 ; gemdrive_trap — the trap #1 hook
@@ -1185,6 +1180,10 @@ gemdrive_trap:
 	lea	16(sp), sp
 	move.l	d0, a4				; a4 = basepage addr
 	reentry_gem_unlock
+	; No basepage (ENSMEM when memory is short): TOS's answer goes back to the
+	; caller, the file closed. Used as an address, it was a bus error.
+	move.l	a4, d0
+	bmi	.pexec_hdr_error
 
 	; Patch the basepage's text/data/bss segment pointers from the header.
 	lea	GEMDRIVE_EXEC_HEADER, a5
@@ -1204,6 +1203,19 @@ gemdrive_trap:
 	move.l	d7, 24(a4)
 	move.l	d5, 28(a4)
 
+	; Text, data and BSS have to fit below p_hitpa, the top of the memory TOS
+	; gave the program. TOS refuses one that does not with ENSMEM; loaded
+	; anyway, its BSS was cleared over whatever lies above.
+	move.l	d7, d0
+	add.l	d5, d0				; the end of the BSS
+	bcs.s	.pexec_no_room
+	cmp.l	4(a4), d0
+	bls.s	.pexec_fits
+.pexec_no_room:
+	moveq	#GEMDOS_ENSMEM, d0
+	bra	.pexec_free_exit
+.pexec_fits:
+
 	; Pexec mode 5 hands back a basepage built without ever reading the program, so
 	; the flags in its header are ours to copy - where TOS's own loader copies them:
 	; from GEMDOS $1700 (TOS 1.62) on. TOS 1.00 to 1.06 leave p_flags 0, measured
@@ -1218,17 +1230,45 @@ gemdrive_trap:
 	; Ship the basepage to the RP for relocation reference.
 	send_write_sync CMD_SAVE_BASEPAGE, 256
 
-	; Read the rest of the PRG file straight into the text segment.
+	; Read the rest of the PRG file straight into the text segment: text, data,
+	; symbols and the fixup table, whose length only the file knows. No
+	; further than p_hitpa: the read ran on over the memory above the TPA.
 	lea	GEMDRIVE_EXEC_HEADER, a5
-	lea	GEMDRIVE_EXEC_PD, a4
-	move.l	8(a4), a4
+	move.l	GEMDRIVE_EXEC_PD+8, a4		; the text base
 	move.l	2(a5), d4
 	add.l	6(a5), d4
 	add.l	14(a5), d4
+	move.l	d4, d6				; the least a whole file holds: text,
+	tst.w	PRG_ABSFLAG(a5)			; data, symbols, and the fixup table's
+	bne.s	.pexec_need_set			; first long when it is relocated
+	addq.l	#4, d6
+.pexec_need_set:
 	add.l	#$FFFF, d4
-
+	move.l	GEMDRIVE_EXEC_PD+4, d0		; p_hitpa
+	sub.l	a4, d0				; the room from the text base up
+	cmp.l	d0, d4
+	bls.s	.pexec_read_all
+	move.l	d0, d4
+.pexec_read_all:
+	movem.l	d4/d6, -(sp)
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
 	bsr	.Fread_core
+	movem.l	(sp)+, d4/d6
+	; Its result counts: a failed or short read was relocated and run.
+	tst.l	d0
+	bmi.s	.pexec_read_failed		; the read's own error
+	cmp.l	d4, d0
+	beq.s	.pexec_read_no_room		; filled the room: the fixups may go on
+	cmp.l	d6, d0
+	bcc.s	.pexec_read_whole
+	moveq	#GEMDOS_EPLFMT, d0		; shorter than its header says
+	bra.s	.pexec_read_failed
+.pexec_read_no_room:
+	moveq	#GEMDOS_ENSMEM, d0
+.pexec_read_failed:
+	move.l	GEMDRIVE_EXEC_PD, a4		; the basepage (p_lowtpa)
+	bra	.pexec_free_exit
+.pexec_read_whole:
 
 	; Close the file.
 	move.l	GEMDRIVE_FOPEN_HANDLE, d3
@@ -1236,6 +1276,11 @@ gemdrive_trap:
 	move.w	GEMDRIVE_FCLOSE_STATUS, d0
 	ext.l	d0
 	bmi	.pexec_exit
+
+	; An absolute program (ph_absflag) is loaded where it is and not relocated,
+	; as by TOS: relocating it changed its code.
+	tst.w	GEMDRIVE_EXEC_HEADER+PRG_ABSFLAG
+	bne	.pexec_zero_bss_no_reloc
 
 	; Walk the relocation table and apply fixups (standard PRG format).
 	lea	GEMDRIVE_EXEC_PD, a5
@@ -1313,17 +1358,22 @@ gemdrive_trap:
 	; Hack for TOS 1.00 and 1.02: trap the exit of the classic PE_GO by
 	; making the Pexec trap's RTE return to .pexec_mshrink_exit, which
 	; goes on to where the caller would have.
+	; Where the caller returns to is kept in Pexec's name argument, which
+	; PE_GO ignores: one place per launch, on the caller's own stack. Kept
+	; in a single slot, a program started by one started here overwrote
+	; it, and the outer one returned into freed memory as it ended.
 	move.l	GD_CALLER_SP(sp), a1		; the caller's stack, at its a6
-	lea	pexec_restore(pc), a2
-	move.l	6(a1), (a2)			; the PC of its frame, after a6 and SR
+	move.l	6(a1), 10(a0)			; the PC of its frame, after a6 and SR
 	lea	.pexec_mshrink_exit(pc), a2
 	move.l	a2, 6(a1)
 	move.w	#PE_GO, 8(a0)			; overwrite the mode with PE_GO
+	bra.s	.pexec_go_args
 
 .pexec_go_and_free_exists:
 	; The GO_AND_FREE also releases the memory of the new process; the
 	; GO does not, and it must be released by hand.
 	clr.l	10(a0)
+.pexec_go_args:
 	move.l	GEMDRIVE_EXEC_PD, 14(a0)
 	clr.l	18(a0)
 	bra	.exec_old_handler
@@ -1339,20 +1389,50 @@ gemdrive_trap:
 ; reentry lock around the Mfree bombed every user-mode program that started
 ; another one on TOS 1.00 and 1.02. Nor is one needed, since Mfree is not a
 ; call this driver takes.
+;
+; The RTE left the caller's Pexec arguments on its stack, as it pushed them:
+; the opcode at 0(sp), the name slot (the return PC) at 4, the basepage at 8.
+; They are this launch's own; GEMDRIVE_EXEC_PD is whichever program was
+; loaded last, a nested one included. Its environment, which Pexec mode 5
+; copied for it, is freed too: each launch lost it.
 .pexec_mshrink_exit:
 	movem.l	d0-d7/a0-a6, -(sp)		; d0 is the child's exit code: keep it
-	move.l	GEMDRIVE_EXEC_PD, -(sp)		; the child's basepage
+	move.l	60+8(sp), a0			; the child's basepage
+	move.l	BASEPAGE_ENV(a0), -(sp)
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1				; release its environment
+	addq.l	#6, sp
+	move.l	60+8(sp), -(sp)
 	move.w	#GEMDOS_Mfree, -(sp)
 	trap	#1				; release the child's memory
 	addq.l	#6, sp
 	movem.l	(sp)+, d0-d7/a0-a6		; Restore registers, Pexec's answer included
-	move.l	pexec_restore(pc), -(sp)
+	move.l	4(sp), -(sp)			; on to where the caller's Pexec returns
 	rts
 
 .pexec_exit_load:
 	move.l	GEMDRIVE_EXEC_PD, d0
 .pexec_exit:
 	return_rte
+
+; The program cannot be loaded once TOS has made its basepage: free that, and
+; the environment Pexec mode 5 copied for it, as TOS's own loader does, then
+; close the file. d0 the answer, a4 the basepage. Left behind, each failed
+; start lost the TPA, which is nearly all free memory.
+.pexec_free_exit:
+	move.l	d0, -(sp)
+	reentry_gem_lock
+	move.l	BASEPAGE_ENV(a4), -(sp)
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1
+	addq.l	#6, sp
+	move.l	a4, -(sp)
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1
+	addq.l	#6, sp
+	reentry_gem_unlock
+	move.l	(sp)+, d0
+	bra.s	.pexec_hdr_error
 
 .pexec_close_exit_fix_hdr_buf:
 	lea	32(sp), sp

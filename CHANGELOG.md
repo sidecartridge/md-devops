@@ -49,6 +49,16 @@ AUTO folder instead.
   wrong. They now load, and an odd-length `Fread` gets its last byte right.
 - **Programs with an odd-sized symbol table** bombed in the loader with an
   address error. They now load, as they do with TOS's own loader.
+- **Programs that do not fit, or are damaged,** are refused as TOS refuses
+  them, instead of being loaded anyway. Starting one with no memory left
+  bombed the Atari; one too big for memory was loaded over the system; a
+  file cut short was run; and each refused start lost nearly all free
+  memory until the next boot. They now answer ENSMEM (-39) or EPLFMT (-66)
+  and give the memory back. **Absolute programs** (marked not to be
+  relocated) are no longer relocated, which broke their code.
+- **On TOS 1.00 and 1.02, a program that starts another one** crashed the
+  Atari as it ended, and each program started lost a little memory. The
+  cartridge now keeps track of each program it starts, however deep.
 - **A read over 4 KB** that did not end on a 4 KB boundary could write up to
   4 KB past the end of the program's buffer. It now stops where it should.
 - **Files and searches left open by a crashed program** no longer pile up.

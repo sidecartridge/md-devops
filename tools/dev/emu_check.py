@@ -160,6 +160,13 @@ class Run:
             return self.record("seed", False, "no flash written")
         self.flash.write_bytes(md_settings.set_values(
             self.flash.read_bytes(), {"WIFI_MODE": "1"}, md_settings.GLOBAL))
+        if self.args.mode == "g":
+            # The boot countdown starts when the firmware's loop does, not
+            # when the menu shows: a slow ST (the Mega STE's memory test, a
+            # busy host) reached the menu with it run out, and it started
+            # [U] before [G] could be pressed. It starts the mode used last.
+            self.flash.write_bytes(md_settings.set_values(
+                self.flash.read_bytes(), {"BOOT_MODE": "G"}))
         for prog, _ in self.programs():
             shutil.copy(prog, self.sd / "devops" / Path(prog).name)
         for prog in self.args.auto or []:
