@@ -709,6 +709,13 @@ Intentionally skips the busy gate — busy state is exactly what
 this verb exists to escape. Returns `409 runner_inactive` only
 when `[U]` was never picked.
 
+From the reset until the Runner is back (its HELLO, a few seconds
+later), every other Runner command answers `503 busy` ("Runner is
+restarting after a reset"), with `Retry-After: 1`. The reset waits in
+the sentinel for the hook to take it, and a command written there
+before then replaced it: the reset never happened, or it did and the
+command was lost. Another `runner reset` is still accepted.
+
 **`curl`**:
 ```sh
 curl -X POST http://sidecart.local/api/v1/runner/reset
@@ -1251,7 +1258,10 @@ Long-lived `tail -f` shape. The response uses HTTP/1.1
 `Transfer-Encoding: chunked` and `Content-Type:
 application/octet-stream` (raw bytes, no encoding). The
 connection stays open until the client disconnects, the device
-reboots, or the network drops.
+reboots, or the network drops. A client that goes away without closing
+(asleep, off the network) is noticed by TCP keepalive: after 30 s
+without traffic the firmware probes it, and frees the connection about
+50 s after it stopped answering.
 
 Each connected client gets its own cursor, snapshotted at the
 moment the connection opens — clients see only bytes emitted
@@ -1476,6 +1486,9 @@ printf '\x01\x00\x00\x04\xde\xad\xbe\xef\x00\x00\x00\x02\x00\x01' | \
 The whole body is checked before any of it is written: a frame that
 runs past the end of the body or of the area fails the request and
 changes nothing.
+
+An `offset` in the query that cannot be read (`?offset`, `?offset=`,
+a bad `%` escape) is a `400`, not frame mode: the body is not written.
 
 Errors for both `PUT` forms: `400 bad_request` (unparseable `offset`,
 truncated frame), `400 out_of_range`, `411 length_required`,

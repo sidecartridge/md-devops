@@ -201,6 +201,15 @@ this one.
   forgot what was running. It now leaves both alone. One that timed out
   also made every later `runner adv load` fail with `ram_overflow` until
   the Atari was reset.
+- **A Runner command sent right after `runner reset`** could cancel the
+  reset, or be lost in it. Until the Runner is back, the others now
+  answer `503` and can be sent again.
+- **`sidecart rom4 write` with an `offset` the cartridge could not read**
+  (a bad `%` escape, or none) wrote the data as if it were frames, at
+  offset 0. It is now refused.
+- **A `debug tail` that went away without closing** (a laptop asleep, a
+  dropped network) kept one of the two connections until the cartridge
+  restarted. It is now let go within about a minute.
 - **Every 503 reply** carries `Retry-After: 1`, as documented. Three kinds
   of error left it out.
 - **The Runner's *busy* reply** had an empty body, so the CLI could only

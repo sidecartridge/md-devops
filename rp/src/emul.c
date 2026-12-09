@@ -564,6 +564,8 @@ void emul_scheduleRunnerRelaunch(uint32_t at_ms) {
   runnerRelaunchAtMs = at_ms;
 }
 
+bool emul_isRunnerRestarting(void) { return runnerRelaunchAtMs != 0; }
+
 // firmware-mode flag.
 //
 // One-way: only a hardware reset clears it. Used by the chandler

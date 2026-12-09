@@ -94,6 +94,13 @@ extern unsigned char __rom_in_ram_start__[];
 #define HTTP_POLL_INTERVAL 8
 #define HTTP_IDLE_TIMEOUT_MS 20000u
 
+// The debug stream is exempt from the idle sweep; a peer that has gone away is
+// found by TCP keepalive instead: after 30 s without traffic, 4 probes 5 s
+// apart, so a vanished client frees its slot in about 50 s.
+#define HTTP_DEBUG_KEEPALIVE_IDLE_MS 30000u
+#define HTTP_DEBUG_KEEPALIVE_INTERVAL_MS 5000u
+#define HTTP_DEBUG_KEEPALIVE_COUNT 4u
+
 typedef enum {
   HC_FREE = 0,
   HC_READ_HEADERS,
@@ -1002,6 +1009,25 @@ static bool query_get(const char *query, const char *key, char *out,
   return false;
 }
 
+// Whether `key` appears in the query at all, with or without a value that
+// query_get() can decode: a caller that changes behaviour on a key's presence
+// must not take an undecodable value for an absent key.
+static bool query_has(const char *query, const char *key) {
+  size_t key_len = strlen(key);
+  const char *p = query;
+  while (*p != '\0') {
+    const char *amp = strchr(p, '&');
+    const char *seg_end = (amp != NULL) ? amp : (p + strlen(p));
+    if ((size_t)(seg_end - p) >= key_len && memcmp(p, key, key_len) == 0 &&
+        (p[key_len] == '=' || p + key_len == seg_end)) {
+      return true;
+    }
+    if (amp == NULL) break;
+    p = amp + 1;
+  }
+  return false;
+}
+
 // --- Path normalisation and jailing ---
 
 // Reads gconfig PARAM_HOSTNAME (used for the API's mDNS name); we
@@ -1629,6 +1655,16 @@ static bool runner_require_accessory(http_conn_t *c) {
   return false;
 }
 
+// From `runner reset` until the Runner's HELLO. The reset waits in the
+// sentinel for the hook to take it, and a command written there in that time
+// replaced it: the reset never happened, or it did and the command was lost.
+static bool runner_require_not_restarting(http_conn_t *c) {
+  if (!emul_isRunnerRestarting()) return true;
+  write_error(c, 503, "Service Unavailable", "busy",
+              "Runner is restarting after a reset");
+  return false;
+}
+
 static bool runner_require_idle(http_conn_t *c) {
   if (!emul_isRunnerBusy()) return true;
   write_error(c, 503, "Service Unavailable", "busy",
@@ -1639,8 +1675,8 @@ static bool runner_require_idle(http_conn_t *c) {
 // Every foreground command: a Runner, something on the ST to serve the
 // command, and no other command in flight.
 static bool runner_require_foreground(http_conn_t *c) {
-  return runner_require_active(c) && runner_require_accessory(c) &&
-         runner_require_idle(c);
+  return runner_require_active(c) && runner_require_not_restarting(c) &&
+         runner_require_accessory(c) && runner_require_idle(c);
 }
 
 // A synchronous command that timed out is still in the sentinel, and the
@@ -2192,6 +2228,7 @@ static void handle_runner_res(http_conn_t *c) {
                 "supported");
     return;
   }
+  if (!runner_require_not_restarting(c)) return;
   if (!runner_require_idle(c)) return;
   if (c->content_length == 0) {
     write_error(c, 411, "Length Required", "length_required",
@@ -2272,6 +2309,7 @@ static void handle_runner_res(http_conn_t *c) {
 // No busy-lock gate — escaping wedged state is the whole point.
 static void handle_runner_adv_jump(http_conn_t *c) {
   if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
   if (emul_getRunnerAdvHookVector() != RUNNER_HOOK_VECTOR_VBL) {
     write_error(c, 409, "Conflict", "wrong_hook",
                 "adv jump requires the VBL hook ($70). Switch "
@@ -2478,6 +2516,7 @@ static void adv_load_finish_ok(http_conn_t *c) {
 static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
                                         size_t body_off, size_t leftover) {
   if (!runner_require_active(c)) return false;
+  if (!runner_require_not_restarting(c)) return false;
   if (emul_getRunnerAdvHookVector() != RUNNER_HOOK_VECTOR_VBL) {
     write_error(c, 409, "Conflict", "wrong_hook",
                 "adv load requires the VBL hook ($70). Switch "
@@ -2610,6 +2649,7 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
 // we want to escape (a wedged Pexec'd program holds it set forever).
 static void handle_runner_adv_meminfo(http_conn_t *c) {
   if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerMeminfoSubmit(now_ms, false);
@@ -2801,6 +2841,16 @@ static void handle_debug_log(http_conn_t *c) {
 
   c->state = HC_STREAM_DEBUG;
 
+  // The idle sweep spares this stream, which can be quiet for hours, so a
+  // client that went away without closing (asleep, off the network) kept its
+  // connection slot until the next reboot. With keepalive, lwIP asks the
+  // peer after a quiet spell and aborts the connection when it stops
+  // answering; srv_err_cb then frees the slot.
+  ip_set_option(c->pcb, SOF_KEEPALIVE);
+  c->pcb->keep_idle = HTTP_DEBUG_KEEPALIVE_IDLE_MS;
+  c->pcb->keep_intvl = HTTP_DEBUG_KEEPALIVE_INTERVAL_MS;
+  c->pcb->keep_cnt = HTTP_DEBUG_KEEPALIVE_COUNT;
+
   // Kick the first drive immediately — if there are bytes already
   // queued (unlikely for a freshly-snapshotted cursor, but cheap
   // to check), they go out without waiting for sent_cb. Otherwise
@@ -2838,10 +2888,15 @@ static void handle_rom4_put(http_conn_t *c) {
                 "Content-Length required");
     return;
   }
-  if (query_get(c->query, "offset", offset_str, sizeof(offset_str))) {
+  if (query_has(c->query, "offset")) {
+    // Present but not decodable (a bad %-escape, too long) is a bad offset,
+    // not frame mode: the body would have been written as frames.
     char *endp = NULL;
-    unsigned long offset = strtoul(offset_str, &endp, 0);
-    if (offset_str[0] == '\0' || *endp != '\0') {
+    unsigned long offset = 0;
+    bool decoded =
+        query_get(c->query, "offset", offset_str, sizeof(offset_str));
+    if (decoded) offset = strtoul(offset_str, &endp, 0);
+    if (!decoded || offset_str[0] == '\0' || *endp != '\0') {
       write_error(c, 400, "Bad Request", "bad_request",
                   "Could not parse `offset` as integer");
       return;
@@ -2958,6 +3013,7 @@ static void handle_rom4_data(http_conn_t *c) {
 #define RUNNER_MEMINFO_TIMEOUT_US 1000000
 static void handle_runner_meminfo(http_conn_t *c) {
   if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
   if (!runner_require_idle(c)) return;
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
