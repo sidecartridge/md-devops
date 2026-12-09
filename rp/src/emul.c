@@ -163,6 +163,9 @@ static int32_t runnerLastResErrno = 0;
 static runner_meminfo_t runnerMeminfo = {0};
 static bool runnerMeminfoHasSnapshot = false;
 static bool runnerMeminfoPending = false;
+// Whether the pending meminfo is the foreground `runner meminfo`, which holds
+// the busy lock, or the hook's, which runs alongside the command in flight.
+static bool runnerMeminfoForeground = false;
 // Pexec(3)/(4) load+exec split state. The
 // m68k Runner's RUNNER_CMD_LOAD handler (Pexec mode 3) returns a
 // basepage pointer in the DONE_LOAD payload; we cache it here so
@@ -442,13 +445,27 @@ bool emul_getRunnerLastResErrno(int32_t *out) {
   return runnerLastHasResErrno;
 }
 
-void emul_recordRunnerMeminfoSubmit(uint32_t now_ms) {
-  runnerLastCommand = RUNNER_LAST_MEMINFO;
-  runnerLastStartedMs = now_ms;
-  runnerLastFinishedMs = 0;
-  runnerLastPath[0] = '\0';
+void emul_recordRunnerMeminfoSubmit(uint32_t now_ms, bool foreground) {
+  // The hook's meminfo is answered while a program runs: touching the busy
+  // lock and last_* here let a second `runner run` in beside the first, and
+  // `runner status` lose the command that was running.
+  if (foreground) {
+    runnerLastCommand = RUNNER_LAST_MEMINFO;
+    runnerLastStartedMs = now_ms;
+    runnerLastFinishedMs = 0;
+    runnerLastPath[0] = '\0';
+    runnerBusy = true;
+  }
+  runnerMeminfoForeground = foreground;
   runnerMeminfoPending = true;
-  runnerBusy = true;
+}
+
+static void meminfoFinished(uint32_t now_ms) {
+  runnerMeminfoPending = false;
+  if (runnerMeminfoForeground) {
+    runnerLastFinishedMs = now_ms;
+    runnerBusy = false;
+  }
 }
 
 void emul_recordRunnerMeminfoDone(const runner_meminfo_t *snap,
@@ -457,9 +474,17 @@ void emul_recordRunnerMeminfoDone(const runner_meminfo_t *snap,
     runnerMeminfo = *snap;
     runnerMeminfoHasSnapshot = true;
   }
-  runnerMeminfoPending = false;
-  runnerLastFinishedMs = now_ms;
-  runnerBusy = false;
+  // Late, after its request timed out: the busy lock may belong to the
+  // command that has run since.
+  if (runnerMeminfoPending) {
+    meminfoFinished(now_ms);
+  }
+}
+
+void emul_recordRunnerMeminfoTimeout(uint32_t now_ms) {
+  // No snapshot is stored: an all-zero one made every later `adv load`
+  // fail its range check (ram_overflow) until the next Runner boot.
+  meminfoFinished(now_ms);
 }
 
 bool emul_isRunnerMeminfoReady(void) { return !runnerMeminfoPending; }

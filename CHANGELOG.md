@@ -196,6 +196,11 @@ this one.
 
 ### The API
 
+- **`runner adv meminfo` while a program ran** marked the Runner as free, so
+  a second `runner run` was accepted beside the first, and `runner status`
+  forgot what was running. It now leaves both alone. One that timed out
+  also made every later `runner adv load` fail with `ram_overflow` until
+  the Atari was reset.
 - **Every 503 reply** carries `Retry-After: 1`, as documented. Three kinds
   of error left it out.
 - **The Runner's *busy* reply** had an empty body, so the CLI could only
