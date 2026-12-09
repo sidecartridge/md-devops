@@ -131,6 +131,14 @@ AUTO folder instead.
   work; `debug tail` shows bytes as they come.
 - **The debug channel no longer shows stray characters** while a program
   writes files through GEMDRIVE.
+- **`debug tail` keeps up.** A quiet stream showed a program's output up to
+  four seconds late, in one burst, and could drop a block when the network
+  was busy. Output now arrives as it is written, and far less of a burst
+  is lost: about 985 of HELLODBG's 1,000 lines, against 579 before.
+- **One failed read of the SD card no longer counts as the card pulled.**
+  A single glitch remounted the card, and every file a program or a
+  transfer had open failed from then on. The card is now read again before
+  it is given up.
 
 ### Feed data to a running program: the rom4 area
 
@@ -163,6 +171,14 @@ this one.
   screen asked TOS for the shift keys' state with every key and left it
   that way, so a game that checks for a key, such as Return, missed it with
   Caps Lock on. TOS's own setting is put back on the way out of the menu.
+- **The relocation address and `_memtop` are checked as you type them.**
+  An odd address (the Atari bombs on it), anything after the number, an
+  address below `$800` or past the end of the Atari's RAM is refused, with
+  the reason, instead of being stored.
+- **Settings can no longer overwrite the Booster's.** A damaged entry in the
+  Booster's list of apps could have this app write its settings over that
+  list; and a start-up that ran out of memory could erase the app's
+  settings. Both now hand over to the Booster and leave the flash alone.
 
 ### The Runner
 

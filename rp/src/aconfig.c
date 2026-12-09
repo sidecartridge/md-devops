@@ -125,6 +125,19 @@ int aconfig_init(const char *currentAppId) {
           (uint16_t)(ptr[UUID_SIZE]) |
           ((uint16_t)(ptr[UUID_SIZE + 1]) << LEFT_SHIFT_EIGHT_BITS);
 
+      // The lookup is the Booster's, but a sector past the config area
+      // (30 sectors; index 30 is the lookup sector itself) would have this
+      // app erase and rewrite flash it does not own on its next save.
+      // Treated as no entry: the Booster takes over.
+      size_t configLen = (size_t)((uintptr_t)&_global_lookup_flash_start -
+                                  (uintptr_t)&_config_flash_start);
+      if ((size_t)sector * FLASH_SECTOR_SIZE + ACONFIG_BUFFER_SIZE >
+          configLen) {
+        DPRINTF("Configuration sector %u is outside the config area\n",
+                sector);
+        break;
+      }
+
       // Convert sector number to actual flash address
       flashAddress =
           (uintptr_t)&_config_flash_start + (sector * FLASH_SECTOR_SIZE);
