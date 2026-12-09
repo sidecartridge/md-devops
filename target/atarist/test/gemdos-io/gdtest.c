@@ -37,6 +37,17 @@
  *   del-open     Fdelete of a file that is open answers EACCDN (-36)
  *   path-long    a path longer than GEMDOS takes answers EPTHNF (-34),
  *                rather than acting on the name cut short
+ *   fread-neg    Fread with a negative count answers the count back and
+ *                reads nothing, as TOS 1.04 to 2.06: buffer and position
+ *                untouched
+ *   attr-zero    a file whose attributes are all clear (no archive bit) is
+ *                found by Fsfirst with mask 0
+ *   attr-dir     a folder is found only with FA_DIR ($10) in the mask; a
+ *                mask of FA_LABEL ($08) alone finds no file or folder
+ *   drive-lower  "c:\NAME" opens a file on the GEMDRIVE drive, as "C:\NAME"
+ *   open-ro      a read-only file opened for writing, or Fcreate over it,
+ *                answers EACCDN (-36); opened for reading it opens
+ *   open-dir     Fopen of a folder's name answers EFILNF (-33)
  *   dfree        Dfree's free bytes fit in a positive 32-bit long
  *
  * Build: ./build.sh (m68k-atari-mint-gcc + libcmini in stcmd's docker).
@@ -245,6 +256,58 @@ int main(void) {
   r = Fdelete("B.BIN");
   if (h >= 0) Fclose((short)h);
   check("del-open", r == -36, "returned", r);
+
+  /* Fread with a negative count. */
+  h = Fopen("PAT.BIN", 0);
+  for (i = 0; i < 16; i++) buf[i] = GUARD;
+  r = Fread((short)h, -1L, buf);
+  i = Fseek(0, (short)h, 1);
+  Fclose((short)h);
+  check("fread-neg", r == -1 && i == 0 && buf[0] == GUARD && buf[15] == GUARD,
+        "returned", r != -1 ? r : (i != 0 ? i : buf[0]));
+
+  /* Fsfirst's attribute rule. */
+  {
+    static char dta2[44];
+    Fsetdta(dta2);
+    h = Fcreate("ATTR0.TXT", 0);
+    if (h >= 0) Fclose((short)h);
+    Fattrib("ATTR0.TXT", 1, 0);
+    r = Fsfirst("ATTR0.TXT", 0);
+    check("attr-zero", r == 0, "returned", r);
+    Fdelete("ATTR0.TXT");
+    Dcreate("ADIR");
+    r = Fsfirst("ADIR", 0);
+    i = Fsfirst("ADIR", 0x10);
+    h = Fsfirst("PAT.BIN", 0x08);
+    check("attr-dir", r == -33 && i == 0 && h == -33, "returned",
+          r != -33 ? r : (i != 0 ? i : h));
+  }
+
+  /* A lowercase drive letter is the same drive. */
+  {
+    static char lower[16] = "c:\\PAT.BIN";
+    lower[0] = (char)('a' + Dgetdrv());
+    h = Fopen(lower, 0);
+    if (h >= 0) Fclose((short)h);
+    check("drive-lower", h >= 0, "returned", h);
+  }
+
+  /* A read-only file, and a folder's name, for Fopen and Fcreate. */
+  Fattrib("A.BIN", 1, 0x01);
+  r = Fopen("A.BIN", 1);
+  if (r >= 0) Fclose((short)r);
+  h = Fopen("A.BIN", 0);
+  if (h >= 0) Fclose((short)h);
+  i = Fcreate("A.BIN", 0);
+  if (i >= 0) Fclose((short)i);
+  Fattrib("A.BIN", 1, 0);
+  check("open-ro", r == -36 && h >= 0 && i == -36, "returned",
+        r != -36 ? r : (h < 0 ? h : i));
+  r = Fopen("ADIR", 0);
+  if (r >= 0) Fclose((short)r);
+  Ddelete("ADIR");
+  check("open-dir", r == -33, "returned", r);
 
   /* A path longer than the 128 bytes GEMDOS takes. */
   {

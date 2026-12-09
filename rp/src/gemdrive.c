@@ -893,7 +893,10 @@ static void __not_in_flash_func(handleFcreateCall)(uint16_t *payload) {
   if (res != FR_OK) {
     DPRINTF("GEMDRIVE Fcreate: '%s' -> fr=%d\n", sdPath, (int)res);
     releaseFileSlot(slotIdx);
-    uint16_t err = (uint16_t)gemdosResourceError(res, -34);  // EPTHNF
+    // A read-only file, or one open elsewhere, is EACCDN, as by TOS.
+    uint16_t err = (res == FR_DENIED || res == FR_LOCKED)
+                       ? (uint16_t)-36
+                       : (uint16_t)gemdosResourceError(res, -34);  // EPTHNF
     writeAppFreeWord(GEMDRIVE_FCREATE_HANDLE_OFFSET, err);
     return;
   }
@@ -1325,8 +1328,13 @@ static void __not_in_flash_func(handleFopenCall)(uint16_t *payload) {
             (unsigned long)mode, (int)res);
     releaseFileSlot(slotIdx);
     // FatFs's lock table is shared with the HTTP server; a full one is out of
-    // handles, not a missing file.
-    uint32_t err = (uint32_t)(int32_t)gemdosResourceError(res, -33);  // EFILNF
+    // handles, not a missing file. A read-only file opened for writing
+    // (FatFs: FR_DENIED), or one open elsewhere, is EACCDN, as by TOS; a
+    // folder's name stays EFILNF (FatFs answers FR_NO_FILE for it), as on
+    // TOS 1.04 to 2.06.
+    uint32_t err = (res == FR_DENIED || res == FR_LOCKED)
+                       ? (uint32_t)-36
+                       : (uint32_t)(int32_t)gemdosResourceError(res, -33);  // EFILNF
     writeAppFreeLong(GEMDRIVE_FOPEN_HANDLE_OFFSET, err);
     return;
   }
@@ -1584,16 +1592,17 @@ static uint8_t __not_in_flash_func(attribsStToFat)(uint8_t stAttribs) {
 // Returns true when this entry should be visible per the caller's
 // `attribs` mask. Source: `(attribs & sdcard_attribsFAT2ST(fattrib))`,
 // with FS_ST_ARCH OR'd into attribs unless FS_ST_LABEL was already set.
+// TOS's own rule, measured on TOS 1.04, 2.06, 4.04 and EmuTOS: a file always
+// matches, whatever its read-only, hidden, system or archive bits and the
+// mask; a folder only with FA_DIR ($10) in the mask; a mask of exactly
+// FA_LABEL ($08) asks for the volume label alone, which this drive has none
+// of. Matching on any common bit, with ARCH added, hid a file without the
+// archive bit (as some PC tools write them) and showed hidden ones only by
+// that bit.
 static bool __not_in_flash_func(entryMatchesAttribs)(const FILINFO *info, uint8_t attribs) {
-  uint8_t st = attribsFatToSt(info->fattrib);
-  uint8_t want = attribs;
-  // Normal files always have ARCH set in FAT — match source's "OR ARCH
-  // unless LABEL bit was set in the request" so apps asking for plain
-  // files don't get filtered out.
-  if (!(want & 0x08 /* FS_ST_LABEL */)) {
-    want |= 0x20 /* FS_ST_ARCH */;
-  }
-  return (want & st) != 0;
+  if (attribs == 0x08 /* FA_LABEL */) return false;
+  if (info->fattrib & AM_DIR) return (attribs & 0x10 /* FA_DIR */) != 0;
+  return true;
 }
 
 // Skip dot-prefixed entries AND entries that don't match the caller's
