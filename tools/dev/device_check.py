@@ -192,7 +192,7 @@ class Check:
     def checks(self, health: dict) -> int:
         if "transfer" in self.args.check:
             self.check_transfer()  # the card and the network only: no ST needed
-        if not self.programs() and not {"locked", "reset-run"} & set(self.args.check):
+        if not self.programs() and not {"locked", "soak", "reset-run"} & set(self.args.check):
             return self.finish()
         if self.machine_report and not self.machine_report.get("checked_in"):
             self.step("st checked in", "fail", "no boot report from the ST since the device "
@@ -208,6 +208,8 @@ class Check:
             self.run_programs(health)
             if "locked" in self.args.check:
                 self.check_locked()
+            if "soak" in self.args.check:
+                self.check_soak()
             if "reset-run" in self.args.check:
                 self.check_reset_run()
         return self.finish()
@@ -285,6 +287,78 @@ class Check:
         self.step("locked: download and delete once closed",
                   "pass" if ok and del_status == 204 else "fail",
                   f"content {'as written' if ok else repr(data)[:40]}, delete {del_status}")
+
+    def largest_free_block(self, rnd: str) -> int | None:
+        """Run LOADTEST.TOS (its checks must pass too) and read the largest
+        free block it reports before it starts: what GEMDOS has left."""
+        prog = ROOT / "target/atarist/test/loader/dist/LOADTEST.TOS"
+        self.api.put_file(prog.name, prog.read_bytes())
+        result = st_programs.run_program(self.api, prog.name, 300)
+        text = (self.api.get_file("LOADTEST.LOG") or b"").decode(errors="replace")
+        match = re.search(r"largest free block before: (\d+)", text)
+        ok = result["ok"] and result["exit_code"] == 0 and match is not None
+        self.step(f"soak: LOADTEST {rnd}", "pass" if ok else "fail",
+                  f"{result['detail']}; largest free block "
+                  f"{match.group(1) if match else 'not reported'}")
+        return int(match.group(1)) if match else None
+
+    def soak_cycle(self, prog: Path, execs: int) -> str | None:
+        """load, exec `execs` times, unload; None when all went right, else
+        what did not."""
+        status, reply = self.api.json("POST", "/api/v1/runner/load",
+                                      {"path": "/" + prog.name, "cmdline": ""})
+        if status != 200 or not reply.get("loaded"):
+            return f"load {prog.name}: {status} {reply.get('code', '')} {reply.get('gemdos_errno', '')}"
+        for n in range(execs):
+            before = self.api.get("/api/v1/runner")
+            started = time.time()
+            status, reply = self.api.json("POST", "/api/v1/runner/exec", {})
+            if status != 202:
+                return f"exec {prog.name} #{n + 1}: {status} {reply.get('code', '')}"
+            result = st_programs.wait_program(self.api, before, started, 120,
+                                              command="PEXEC_EXEC")
+            if not result["ok"] or result["exit_code"] != 0:
+                return f"exec {prog.name} #{n + 1}: {result['detail']}"
+        status, reply = self.api.json("POST", "/api/v1/runner/unload", {})
+        if status != 200 or not reply.get("unloaded"):
+            return f"unload {prog.name}: {status} {reply.get('code', '')} {reply.get('gemdos_errno', '')}"
+        return None
+
+    def check_soak(self):
+        """--check soak: the Runner's load, exec and unload, --soak-cycles
+        times over three programs (a program kept loaded is exec'd twice
+        when it keeps no state between runs), with GEMDOS's largest free
+        block measured by LOADTEST before and after: it must not shrink."""
+        progs = [(ROOT / "target/atarist/test/gemdos-io/dist/GDTEST.TOS", 1),
+                 (ROOT / "target/atarist/test/hello-debug/dist/HELLODBG.TOS", 2),
+                 (ROOT / "target/atarist/test/conterm/dist/CONTERM.TOS", 2)]
+        for prog, _ in progs:
+            self.api.put_file(prog.name, prog.read_bytes())
+        health_before = self.api.get("/api/v1/system/health")
+        free_before = self.largest_free_block("before")
+        started = time.time()
+        problem, done = None, 0
+        for cycle in range(1, self.args.soak_cycles + 1):
+            for prog, execs in progs:
+                problem = self.soak_cycle(prog, execs)
+                if problem:
+                    break
+                done += 1
+            if problem:
+                problem = f"cycle {cycle}: {problem}"
+                break
+        loads = len(progs) * self.args.soak_cycles
+        problems = ([problem] if problem else []) + st_programs.health_problems(
+            health_before, self.api.get("/api/v1/system/health"))
+        self.step(f"soak: {self.args.soak_cycles} cycles of load, exec, unload",
+                  "fail" if problems else "pass",
+                  "; ".join(problems) or f"{done} of {loads} loads, "
+                  f"{sum(e for _, e in progs) * self.args.soak_cycles} execs, in "
+                  f"{time.time() - started:.0f} s")
+        free_after = self.largest_free_block("after")
+        if free_before is not None and free_after is not None:
+            self.step("soak: no memory lost", "pass" if free_after == free_before else "fail",
+                      f"largest free block {free_before} before, {free_after} after")
 
     def check_reset_run(self):
         """--check reset-run: `runner reset`, then `runner run` at once is
@@ -406,10 +480,14 @@ def main() -> int:
                     help='a sidecart command to repeat while each program runs, '
                     'e.g. "runner adv meminfo"')
     ap.add_argument("--check", action="append", default=[],
-                    choices=["transfer", "locked", "reset-run"],
+                    choices=["transfer", "locked", "soak", "reset-run"],
                     help="transfer: 4 MB up and down, and an upload cut off; locked: a file "
-                    "a program has open answers 409 (HOLDOPEN.TOS); reset-run: runner reset, "
+                    "a program has open answers 409 (HOLDOPEN.TOS); soak: --soak-cycles of the "
+                    "Runner's load, exec and unload, memory measured before and after; "
+                    "reset-run: runner reset, "
                     "then run refused until the Runner is back (repeatable)")
+    ap.add_argument("--soak-cycles", type=int, default=20, metavar="N",
+                    help="cycles for --check soak (default 20)")
     ap.add_argument("--machine", help="name the machine (default: read over the probe)")
     ap.add_argument("--no-swd", action="store_true", help="do not use the Debug Probe")
     ap.add_argument("--no-serial", action="store_true",

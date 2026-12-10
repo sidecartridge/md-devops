@@ -165,7 +165,9 @@ programs N times in a row, `--during` repeats a sidecart command beside each one
 `emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
 then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
 the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
-then accepted. `--check locked` runs `HOLDOPEN.TOS`
+then accepted. `--check soak` runs the Runner's `load`, `exec` and `unload` `--soak-cycles` times
+(20) over GDTEST, HELLODBG and CONTERM, and measures GEMDOS's largest free block with LOADTEST
+before and after: it must not shrink. `--check locked` runs `HOLDOPEN.TOS`
 (`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
 download and a delete of it answer 409 meanwhile and work once it has closed (on the device only:
 EmuMD's card keeps no locks). `GDMORE.TOS` (`target/atarist/test/gemdos-more`) checks `Dgetpath`, `Fdatime` on its handle's
@@ -194,12 +196,14 @@ The release gate's device checks for the machine the cartridge is in, in one com
 mode it brings the device to the setup menu (restarting the RP over the probe when a mode is
 running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, GDMORE,
 LOADTEST, HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
-`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), then reset-then-run. The only
+`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), the Runner soak, then
+reset-then-run. The only
 thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
 key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
 probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
 check's report. Needs a `debug` build (the probe's key and countdown commands use its mailbox)
-and the test programs built. This app's own, like `device_check.py`.
+and the test programs built. This app's own, like `device_check.py`. Don't run `check.sh` at the same time:
+it rebuilds the test programs, and a program deleted under the gate fails its step.
 
 ## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
 

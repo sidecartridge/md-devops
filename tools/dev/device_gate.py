@@ -171,6 +171,8 @@ class Gate:
                 self.check(mode, "IOSTRESS beside runner meminfo", "--run",
                            str(PROGS["iostress"]), "--during", "runner meminfo",
                            "--run-timeout", "900")
+        self.check(mode, "Runner soak", "--check", "soak",
+                   "--soak-cycles", "4" if self.args.quick else "20")
         # Last: it resets the ST.
         self.check(mode, "reset, then run", "--check", "reset-run", "--run", str(PROGS["gdtest"]))
 
