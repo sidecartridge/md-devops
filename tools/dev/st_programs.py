@@ -36,14 +36,27 @@ class Api:
 
     def request(self, method: str, path: str, body: bytes | None = None,
                 headers: dict | None = None, timeout: float | None = None):
-        """(status, body bytes); an HTTP error is an answer, not an exception."""
-        req = urllib.request.Request(self.base + path, data=body, method=method,
-                                     headers=headers or {})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as reply:
-                return reply.status, reply.read()
-        except urllib.error.HTTPError as err:
-            return err.code, err.read()
+        """(status, body bytes); an HTTP error is an answer, not an exception.
+
+        The firmware serves two connections at once, and the debug stream
+        holds one: a request that arrives while the previous one is still
+        closing is turned away ("connection pool full"). That is retried, a
+        few times, as any client would; anything else is raised."""
+        for attempt in range(4):
+            req = urllib.request.Request(self.base + path, data=body, method=method,
+                                         headers=headers or {})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as reply:
+                    return reply.status, reply.read()
+            except urllib.error.HTTPError as err:
+                return err.code, err.read()
+            except (ConnectionResetError, ConnectionRefusedError,
+                    urllib.error.URLError) as err:
+                reason = getattr(err, "reason", err)
+                if attempt == 3 or not isinstance(
+                        reason, (ConnectionResetError, ConnectionRefusedError)):
+                    raise
+                time.sleep(0.5 * (attempt + 1))
 
     def json(self, method: str, path: str, obj=None):
         body = None if obj is None else json.dumps(obj).encode()

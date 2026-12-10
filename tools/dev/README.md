@@ -168,7 +168,10 @@ the ST through the Runner and checks that `runner run` is refused (503) until th
 then accepted. `--check locked` runs `HOLDOPEN.TOS`
 (`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
 download and a delete of it answer 409 meanwhile and work once it has closed (on the device only:
-EmuMD's card keeps no locks). `CONTERM.TOS` (`target/atarist/test/conterm`) fails when conterm's
+EmuMD's card keeps no locks). `GDMORE.TOS` (`target/atarist/test/gemdos-more`) checks `Dgetpath`, `Fdatime` on its handle's
+file only, and that what a program leaves open when it ends (files and a search) is closed: its
+`Fdatime` checks need the device's card, which keeps dates. `CONTERM.TOS`
+(`target/atarist/test/conterm`) fails when conterm's
 bit 3 is still set after the setup menu, which made every key carry the shift state.
 
 With the Debug Probe it names the machine from the `_MCH` cookie the ST publishes (shared variable
@@ -189,8 +192,8 @@ tools/dev/device_gate.py --modes g --quick              # [G] only, one round, n
 
 The release gate's device checks for the machine the cartridge is in, in one command. For each
 mode it brings the device to the setup menu (restarting the RP over the probe when a mode is
-running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, LOADTEST,
-HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
+running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, GDMORE,
+LOADTEST, HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
 `runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), then reset-then-run. The only
 thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
 key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the

@@ -42,6 +42,7 @@ import st_programs  # noqa: E402
 TEST = ROOT / "target" / "atarist" / "test"
 PROGS = {
     "gdtest": TEST / "gemdos-io/dist/GDTEST.TOS",
+    "gdmore": TEST / "gemdos-more/dist/GDMORE.TOS",
     "loadtest": TEST / "loader/dist/LOADTEST.TOS",
     "hellodbg": TEST / "hello-debug/dist/HELLODBG.TOS",
     "conterm": TEST / "conterm/dist/CONTERM.TOS",
@@ -159,7 +160,7 @@ class Gate:
     def mode_checks(self, mode: str):
         rounds = "1" if self.args.quick else "3"
         progs = []
-        for key in ("gdtest", "loadtest", "hellodbg", "conterm"):
+        for key in ("gdtest", "gdmore", "loadtest", "hellodbg", "conterm"):
             progs += ["--run", str(PROGS[key])]
         self.check(mode, "programs", "--rounds", rounds, *progs,
                    "--check", "transfer", "--check", "locked")
