@@ -62,6 +62,12 @@ SIDECART = [sys.executable, str(ROOT / "cli" / "sidecart.py")]
 MACHINES = {0: "st", 1: "ste", 2: "tt", 3: "falcon"}
 
 
+def swd(*argv: str) -> tuple[int, str]:
+    out = subprocess.run([sys.executable, str(DEV / "swd.py"), *argv],
+                         capture_output=True, text=True, timeout=120)
+    return out.returncode, (out.stdout + out.stderr).strip()
+
+
 def probe_machine() -> str | None:
     """Which machine the cartridge is in, from shared variable 0 over SWD."""
     try:
@@ -192,6 +198,10 @@ class Check:
     def checks(self, health: dict) -> int:
         if "transfer" in self.args.check:
             self.check_transfer()  # the card and the network only: no ST needed
+        if "wifi" in self.args.check:
+            self.check_wifi()
+        if "sd-pull" in self.args.check:
+            self.check_sd_pull()
         if not self.programs() and not {"locked", "soak", "reset-run"} & set(self.args.check):
             return self.finish()
         if self.machine_report and not self.machine_report.get("checked_in"):
@@ -213,6 +223,120 @@ class Check:
             if "reset-run" in self.args.check:
                 self.check_reset_run()
         return self.finish()
+
+    def answers(self) -> bool:
+        try:
+            st_programs.Api(self.args.host, timeout=2).get("/api/v1/ping")
+            return True
+        except (OSError, RuntimeError):
+            return False
+
+    def wifi_counters(self) -> dict:
+        health = self.api.get("/api/v1/system/health")
+        return health.get("wifi") or {}
+
+    def check_wifi(self):
+        """--check wifi: the link supervisor brings the device back by itself,
+        after the station leaves the network (DEVHOOKS_APP_WIFI_LEAVE) and
+        after the gateway stops answering while the link looks perfect
+        (DEVHOOKS_APP_WIFI_FAKE_GATEWAY, which only the 60 s gateway probe
+        can notice). Debug builds, over the probe. Measures how long until
+        the API answers again, with the health report's counters."""
+        cases = (("leave the network", "wifi_leave", "rejoins", 120),
+                 ("gateway unreachable", "wifi_fake_gateway", "unreachable", 300))
+        for label, app, counter, limit in cases:
+            before = self.wifi_counters()
+            rc, out = swd("app", app)
+            if rc != 0 or "result 1" not in out:
+                self.step(f"wifi: {label}", "fail", f"swd.py app {app}: {out[-120:]}")
+                continue
+            started = time.time()
+            down_at = None
+            while time.time() - started < limit:
+                if self.answers():
+                    if down_at is not None or counter == "unreachable":
+                        try:
+                            after = self.wifi_counters()
+                        except (OSError, RuntimeError):
+                            after = {}
+                        if after.get(counter, 0) > before.get(counter, 0) and after.get("link_up"):
+                            break
+                elif down_at is None:
+                    down_at = time.time() - started
+                time.sleep(1)
+            else:
+                self.step(f"wifi: {label}", "fail",
+                          f"not back within {limit} s (down after "
+                          f"{down_at if down_at is not None else '-'} s)")
+                continue
+            back = time.time() - started
+            after = self.wifi_counters()
+            self.step(f"wifi: {label}", "pass",
+                      f"answering again after {back:.0f} s"
+                      + (f" (silent for {back - down_at:.0f} s)" if down_at is not None else "")
+                      + f"; {counter} {before.get(counter, 0)} -> {after.get(counter, 0)}, "
+                      f"power_save {after.get('power_save')}")
+
+    def say(self, text: str):
+        print(f"\n>>> {text}", flush=True)
+
+    def check_sd_pull(self):
+        """--check sd-pull: one action from you, twice. While the card is
+        read without pause, pull it: the first answer that is not 200 must
+        be 503 no_sd_card at once (not 500 disk_error), and the card put back
+        must be mounted again within seconds. With the Runner up, GDTEST then
+        runs, to show GEMDRIVE serves from the card again."""
+        def probe():
+            try:
+                status, reply = self.api.json("GET", "/api/v1/gemdrive/files?path=/")
+                return status, reply.get("code", "")
+            except (OSError, RuntimeError) as err:
+                return 0, str(err)[:40]
+        status, _ = probe()
+        if status != 200:
+            self.step("sd: card in", "fail", f"the card is not answering ({status})")
+            return
+        self.say("PULL THE SD CARD OUT NOW. Waiting for the device to notice...")
+        seen, first, started = [], None, time.time()
+        while time.time() - started < 600:
+            status, code = probe()
+            if status != 200:
+                first = (status, code, time.time())
+                seen.append(f"{status} {code}".strip())
+                break
+            time.sleep(0.2)
+        if first is None:
+            self.step("sd: pulled", "fail", "the card still answered after 10 minutes")
+            return
+        # What the next requests answer while it is out.
+        for _ in range(5):
+            status, code = probe()
+            seen.append(f"{status} {code}".strip())
+            time.sleep(0.5)
+        ok = first[0] == 503 and first[1] == "no_sd_card" and all(
+            s == "503 no_sd_card" for s in seen)
+        self.step("sd: pulled: 503 no_sd_card at once", "pass" if ok else "fail",
+                  "answers: " + ", ".join(seen))
+        self.say("PUT THE SD CARD BACK NOW. Waiting for the remount...")
+        back_from = time.time()
+        while time.time() - back_from < 600:
+            status, code = probe()
+            if status == 200:
+                break
+            time.sleep(0.5)
+        if status != 200:
+            self.step("sd: put back: mounted again", "fail", "not mounted within 10 minutes")
+            return
+        # From the moment the card went back in is unknown: from the prompt.
+        self.step("sd: put back: mounted again", "pass",
+                  f"listing answers 200 {time.time() - back_from:.1f} s after the prompt")
+        runner = self.api.get("/api/v1/runner")
+        if runner.get("active") and (not runner.get("tsr") or runner.get("accessory")):
+            prog = ROOT / "target/atarist/test/gemdos-io/dist/GDTEST.TOS"
+            self.api.put_file(prog.name, prog.read_bytes())
+            result = st_programs.run_program(self.api, prog.name, 120)
+            self.step("sd: GEMDRIVE after the remount", "pass" if result["ok"] and
+                      result["exit_code"] == 0 else "fail", result["detail"])
 
     def check_transfer(self):
         """--check transfer: a 4 MB file up and down, byte for byte; then an
@@ -480,8 +604,10 @@ def main() -> int:
                     help='a sidecart command to repeat while each program runs, '
                     'e.g. "runner adv meminfo"')
     ap.add_argument("--check", action="append", default=[],
-                    choices=["transfer", "locked", "soak", "reset-run"],
-                    help="transfer: 4 MB up and down, and an upload cut off; locked: a file "
+                    choices=["transfer", "wifi", "sd-pull", "locked", "soak", "reset-run"],
+                    help="transfer: 4 MB up and down, and an upload cut off; wifi: the "
+                    "device rejoins by itself (debug build, probe); sd-pull: pull the card "
+                    "and put it back when told; locked: a file "
                     "a program has open answers 409 (HOLDOPEN.TOS); soak: --soak-cycles of the "
                     "Runner's load, exec and unload, memory measured before and after; "
                     "reset-run: runner reset, "
