@@ -142,6 +142,31 @@ ST to `[U]` still need a person (`--manual`; they are skipped otherwise). The ma
 a `debug` build. `--json` writes the results with the build ID and the console log since the last
 boot.
 
+## ST test programs on the device: `device_check.py`
+
+```bash
+tools/dev/device_check.py --run target/atarist/test/gemdos-io/dist/GDTEST.TOS --rounds 3
+tools/dev/device_check.py --host 192.168.1.50 \
+    --run target/atarist/test/io-stress/dist/IOSTRESS.TOS --during "runner adv meminfo"
+tools/dev/device_check.py --host 127.0.0.1:8080 --no-swd --machine emumd-st --run ...   # EmuMD
+```
+
+Uploads each program to the card, runs it through the Runner and judges it with nobody watching
+the ST: its exit code (the test programs exit with their number of failed checks), then its report
+file (`<STEM>.LOG`) fetched from the card, then the health report before and after (a reboot, a
+crash or a ROM3 overrun fails the step). The debug channel is recorded in `debug.txt`; it can lose
+bytes, so it only explains a program that died before writing its report. `--rounds N` runs the
+programs N times in a row, `--during` repeats a sidecart command beside each one, as in
+`emu_check.py`.
+
+With the Debug Probe it names the machine from the `_MCH` cookie the ST publishes (shared variable
+0); without it, `--machine`. Results go to `tools/dev/logs/device/<time>-<machine>/`
+(`report.json`, each program's report, `debug.txt`); the exit code counts failed and skipped steps,
+and a step not run is never a pass. The Runner must be started first (`[U]`, or `[G]` with the
+GEMDRIVE Runner once `DEVOPS.ACC` has reported in). The same checks run against an EmuMD session
+kept up with `emu_check.py --keep`, which serves the same API. Like `smoke.py`, it is this app's
+own, not one of the portable tools. The running and judging is in `st_programs.py`.
+
 ## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
 
 Without the hardware, EmuMD runs the firmware's own C code and cartridge in its fork of Hatari (see
