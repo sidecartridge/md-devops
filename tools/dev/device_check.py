@@ -151,7 +151,20 @@ class Check:
         except (OSError, RuntimeError) as err:
             print(f"the device does not answer at {self.args.host}: {err}")
             return 1
-        machine = self.args.machine or (None if self.args.no_swd else probe_machine())
+        # The machine and its TOS as the ST reported them at boot
+        # (GET /api/v1/system/machine); a firmware without that endpoint
+        # (404, v1.1.0) leaves it to the probe or --machine.
+        status, self.machine_report = self.api.json("GET", "/api/v1/system/machine")
+        if status != 200:
+            self.machine_report = None
+        reported = None
+        if self.machine_report and self.machine_report.get("checked_in"):
+            tos = self.machine_report.get("tos") or {}
+            reported = (f"{self.machine_report.get('machine') or self.machine_report.get('mch')}"
+                        f"-tos{tos.get('version', '').replace('.', '')}" if tos else
+                        self.machine_report.get("machine"))
+        machine = self.args.machine or reported or (
+            None if self.args.no_swd else probe_machine())
         self.machine = machine or "unknown"
         self.build = health.get("build")
         self.work = DEV / "logs" / "device" / f"{time.strftime('%Y%m%d-%H%M%S')}-{self.machine}"
@@ -159,6 +172,15 @@ class Check:
         print(f"device {self.args.host}: {ping.get('version')} build {self.build}"
               f" ({'debug' if health.get('debug') else 'release'}), machine {self.machine}"
               f"{'' if machine else ' (give --machine, or connect the probe)'}")
+        if self.machine_report:
+            if self.machine_report.get("checked_in"):
+                tos = self.machine_report.get("tos") or {}
+                print(f"the ST reported: {self.machine_report.get('machine')} "
+                      f"(_MCH {self.machine_report.get('mch')}), TOS {tos.get('version', '?')} of "
+                      f"{tos.get('date', '?')}, country {tos.get('country', '?')}, "
+                      f"{'PAL' if tos.get('pal') else 'NTSC'}, {self.machine_report.get('ram_kb')} KB")
+            else:
+                print("the ST has not checked in since the device started: reset the ST first")
         print(f"report: {self.work.relative_to(ROOT)}")
         self.start_channels()
         try:
@@ -168,9 +190,14 @@ class Check:
             self.write_report()
 
     def checks(self, health: dict) -> int:
-
         if "transfer" in self.args.check:
-            self.check_transfer()
+            self.check_transfer()  # the card and the network only: no ST needed
+        if not self.programs():
+            return self.finish()
+        if self.machine_report and not self.machine_report.get("checked_in"):
+            self.step("st checked in", "fail", "no boot report from the ST since the device "
+                      "started (a flash, or the Multi-device alone restarted): reset the ST")
+            return self.finish()
         runner = self.api.get("/api/v1/runner")
         if not runner.get("active"):
             self.step("runner", "fail", "the Runner is not active: start [U], or [G] "
@@ -312,7 +339,8 @@ class Check:
     def write_report(self):
         failed = sum(s["result"] == "fail" for s in self.steps)
         skipped = sum(s["result"] == "skipped" for s in self.steps)
-        report = {"host": self.args.host, "machine": self.machine, "build": self.build,
+        report = {"host": self.args.host, "machine": self.machine,
+                  "st": getattr(self, "machine_report", None), "build": self.build,
                   "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": self.steps,
                   "failed": failed, "skipped": skipped,
                   "channels": getattr(self, "channels", [])}
@@ -351,7 +379,7 @@ def main() -> int:
         ap.error("give at least one --run PROG or --check")
     if "reset-run" in args.check and not args.run:
         ap.error("--check reset-run runs the first --run PROG once the Runner is back")
-    for prog, _ in ((Path(a.partition("@")[0]), 0) for a in args.run):
+    for prog, _ in ((Path(a.partition("@")[0]), 0) for a in args.run or []):
         if not prog.is_file():
             ap.error(f"{prog}: no such file (build the test programs first)")
     return Check(args).run()
