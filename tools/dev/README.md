@@ -164,7 +164,11 @@ programs N times in a row, `--during` repeats a sidecart command beside each one
 `emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
 then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
 the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
-then accepted.
+then accepted. `--check locked` runs `HOLDOPEN.TOS`
+(`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
+download and a delete of it answer 409 meanwhile and work once it has closed (on the device only:
+EmuMD's card keeps no locks). `CONTERM.TOS` (`target/atarist/test/conterm`) fails when conterm's
+bit 3 is still set after the setup menu, which made every key carry the shift state.
 
 With the Debug Probe it names the machine from the `_MCH` cookie the ST publishes (shared variable
 0); without it, `--machine`. Results go to `tools/dev/logs/device/<time>-<machine>/`

@@ -196,6 +196,13 @@ def run_program(api: Api, name: str, timeout: float,
     if status != 202:
         return {"ok": False, "exit_code": None, "seconds": 0,
                 "detail": f"run answered {status}: {reply.get('code', reply)}"}
+    return wait_program(api, before, started, timeout, abort, trace, traced_before)
+
+
+def wait_program(api: Api, before: dict, started: float, timeout: float,
+                 abort=lambda: None, trace=lambda: "", traced_before: int = 0) -> dict:
+    """Wait for a program started with POST /api/v1/runner/run to end.
+    `before` is the Runner's status read before the run was sent."""
     run_started_ms = None  # last_started_at_ms of this run, once seen
     end = started + timeout
     while time.time() < end:
