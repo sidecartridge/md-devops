@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2.0 (unreleased)
+## v1.2.0 (2026-12-10) — the GEMDRIVE Runner
 
 Run programs from the GEM desktop, feed data to a program while it runs,
 and load programs that GEMDRIVE used to crash on.
