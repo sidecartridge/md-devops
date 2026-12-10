@@ -165,7 +165,12 @@ programs N times in a row, `--during` repeats a sidecart command beside each one
 `emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
 then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
 the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
-then accepted. `--check soak` runs the Runner's `load`, `exec` and `unload` `--soak-cycles` times
+then accepted. `--check wifi` makes the firmware leave the network, then point its gateway at an address
+nothing answers (the `debug` build's `wifi_leave` and `wifi_fake_gateway`, over the probe), and
+times how long the link supervisor takes to bring the API back each time, with the health report's
+`rejoins` and `unreachable` counters. `--check sd-pull` asks you to pull the card while it reads
+it without pause: the first answer must be 503 `no_sd_card`, not 500; then to put it back: the
+listing must answer again, and with the Runner up GDTEST runs. `--check soak` runs the Runner's `load`, `exec` and `unload` `--soak-cycles` times
 (20) over GDTEST, HELLODBG and CONTERM, and measures GEMDOS's largest free block with LOADTEST
 before and after: it must not shrink. `--check locked` runs `HOLDOPEN.TOS`
 (`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
