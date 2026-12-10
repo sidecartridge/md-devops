@@ -157,7 +157,10 @@ file (`<STEM>.LOG`) fetched from the card, then the health report before and aft
 crash or a ROM3 overrun fails the step). The debug channel is recorded in `debug.txt`; it can lose
 bytes, so it only explains a program that died before writing its report. `--rounds N` runs the
 programs N times in a row, `--during` repeats a sidecart command beside each one, as in
-`emu_check.py`.
+`emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
+then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
+the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
+then accepted.
 
 With the Debug Probe it names the machine from the `_MCH` cookie the ST publishes (shared variable
 0); without it, `--machine`. Results go to `tools/dev/logs/device/<time>-<machine>/`

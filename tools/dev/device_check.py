@@ -38,10 +38,12 @@ emu_check.py: it is not one of the portable probe tools.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -128,6 +130,8 @@ class Check:
               f"{'' if machine else ' (give --machine, or connect the probe)'}")
         print(f"report: {self.work.relative_to(ROOT)}")
 
+        if "transfer" in self.args.check:
+            self.check_transfer()
         runner = self.api.get("/api/v1/runner")
         if not runner.get("active"):
             self.step("runner", "fail", "the Runner is not active: start [U], or [G] "
@@ -136,7 +140,73 @@ class Check:
             mode = "[G], DEVOPS.ACC" if runner.get("tsr") else "[U]"
             self.step("runner", "pass", mode)
             self.run_programs(health)
+            if "reset-run" in self.args.check:
+                self.check_reset_run()
         return self.finish()
+
+    def check_transfer(self):
+        """--check transfer: a 4 MB file up and down, byte for byte; then an
+        upload cut off half way, which must leave nothing on the card."""
+        before = self.api.get("/api/v1/system/health")
+        data = os.urandom(4 * 1024 * 1024)
+        start = time.time()
+        status = self.api.put_file("XFER4MB.BIN", data)
+        up = time.time() - start
+        if not self.step("transfer: 4 MB up", "pass" if status in (200, 201) else "fail",
+                         f"HTTP {status} in {up:.1f} s ({len(data) / up / 1024:.0f} KB/s)"):
+            return
+        start = time.time()
+        back = self.api.get_file("XFER4MB.BIN")
+        down = time.time() - start
+        same = back is not None and hashlib.md5(back).digest() == hashlib.md5(data).digest()
+        self.step("transfer: 4 MB down", "pass" if same else "fail",
+                  f"{'identical' if same else 'DIFFERENT' if back else 'not read'}"
+                  f" in {down:.1f} s ({len(data) / down / 1024:.0f} KB/s)")
+        self.api.delete_file("XFER4MB.BIN")
+
+        # An upload whose client goes away half way.
+        host, _, port = self.args.host.partition(":")
+        with socket.create_connection((host, int(port or 80)), timeout=10) as sock:
+            sock.sendall(b"PUT /api/v1/gemdrive/files/XFERCUT.BIN?overwrite=1 HTTP/1.1\r\n"
+                         b"Host: x\r\nContent-Length: 4194304\r\n\r\n" + data[:300000])
+        time.sleep(3)
+        listing = self.api.json("GET", "/api/v1/gemdrive/files?path=/")[1]
+        names = {e.get("name") for e in listing.get("entries", [])}
+        left = sorted(n for n in names if n in ("XFERCUT.BIN", "UPLOAD~0.TMP", "UPLOAD~1.TMP"))
+        problems = st_programs.health_problems(before, self.api.get("/api/v1/system/health"))
+        self.step("transfer: upload cut off", "fail" if left or problems else "pass",
+                  "; ".join(([f"left on the card: {', '.join(left)}"] if left else []) + problems)
+                  or "nothing left on the card, health clean")
+
+    def check_reset_run(self):
+        """--check reset-run: `runner reset`, then `runner run` at once is
+        refused (503) until the Runner is back; then a program runs."""
+        prog = self.programs()[0][0].name if self.programs() else None
+        status, _ = self.api.json("POST", "/api/v1/runner/reset")
+        if not self.step("reset: runner reset", "pass" if status in (200, 202) else "fail",
+                         f"HTTP {status}"):
+            return
+        start, codes, back = time.time(), [], None
+        while time.time() - start < 120:
+            code, reply = self.api.json("POST", "/api/v1/runner/run", {"path": "/" + (prog or "X")})
+            codes.append(code)
+            if code == 202 or (code not in (503,) and code != 409):
+                back = time.time() - start
+                break
+            time.sleep(0.5)
+        refused = codes and codes[0] == 503
+        self.step("reset: run refused while restarting", "pass" if refused else "fail",
+                  f"first answer {codes[0] if codes else None}, {codes.count(503)} x 503")
+        if back is None:
+            self.step("reset: Runner back", "fail", "no run accepted within 120 s")
+            return
+        if codes[-1] == 202:
+            # That run was accepted: wait for it, so the next check starts clean.
+            end = time.time() + self.args.run_timeout
+            while time.time() < end and self.api.get("/api/v1/runner").get("busy"):
+                time.sleep(0.5)
+        self.step("reset: Runner back", "pass" if codes[-1] == 202 else "fail",
+                  f"run accepted after {back:.1f} s" if codes[-1] == 202 else f"answered {codes[-1]}")
 
     def run_programs(self, health):
         capture = st_programs.DebugCapture(self.api, self.work / "debug.txt").start()
@@ -222,12 +292,17 @@ def main() -> int:
     ap.add_argument("--during", metavar="COMMAND",
                     help='a sidecart command to repeat while each program runs, '
                     'e.g. "runner adv meminfo"')
+    ap.add_argument("--check", action="append", default=[], choices=["transfer", "reset-run"],
+                    help="transfer: 4 MB up and down, and an upload cut off; reset-run: "
+                    "runner reset, then run refused until the Runner is back (repeatable)")
     ap.add_argument("--machine", help="name the machine (default: read over the probe)")
     ap.add_argument("--no-swd", action="store_true", help="do not use the Debug Probe")
     ap.add_argument("--http-timeout", type=float, default=10, metavar="SECONDS")
     args = ap.parse_args()
-    if not args.run:
-        ap.error("give at least one --run PROG")
+    if not args.run and not args.check:
+        ap.error("give at least one --run PROG or --check")
+    if "reset-run" in args.check and not args.run:
+        ap.error("--check reset-run runs the first --run PROG once the Runner is back")
     for prog, _ in ((Path(a.partition("@")[0]), 0) for a in args.run):
         if not prog.is_file():
             ap.error(f"{prog}: no such file (build the test programs first)")
