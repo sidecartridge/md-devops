@@ -10,8 +10,8 @@ A program is judged, in this order, by:
   1. its exit code, from GET /api/v1/runner once the Runner is idle again;
   2. its report file (<STEM>.LOG) fetched from the card, when it writes one:
      the "N failed" line and every "FAIL" line;
-  3. the debug channel, kept for the record: it can lose bytes, so it only
-     explains a program that died before writing its report.
+  3. the debug channels, kept for the record: they explain a program that
+     died before writing its report, and do not decide anything.
 
 This module is this app's own (it uses the app's HTTP API), like smoke.py and
 emu_check.py: it is not one of the portable probe tools.
@@ -78,13 +78,18 @@ class Api:
 
 class DebugCapture:
     """The debug channel (GET /api/v1/debug/log), copied to a file while it
-    runs. The stream shows only what is sent after it opens."""
+    runs. The stream shows only what is sent after it opens, so it is opened
+    once and read without a timeout: a timeout in the middle of the chunked
+    reply broke the reader, and every reconnection lost what was sent while it
+    was away. stop() closes the socket under the blocked read."""
 
     def __init__(self, api: Api, path: Path):
         self.api, self.path = api, path
         self.stop_flag = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.bytes = 0
+        self.connections = 0
+        self.sock = None
 
     def start(self):
         self.thread.start()
@@ -92,26 +97,44 @@ class DebugCapture:
         return self
 
     def _run(self):
+        import http.client
+        host, _, port = self.api.base[len("http://"):].partition(":")
         with open(self.path, "wb") as out:
             while not self.stop_flag.is_set():
+                conn = None
                 try:
-                    req = urllib.request.Request(self.api.base + "/api/v1/debug/log")
-                    with urllib.request.urlopen(req, timeout=2) as reply:
-                        while not self.stop_flag.is_set():
-                            try:
-                                chunk = reply.read1(4096)
-                            except TimeoutError:
-                                continue
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            out.flush()
-                            self.bytes += len(chunk)
-                except (OSError, urllib.error.URLError):
+                    conn = http.client.HTTPConnection(host, int(port or 80), timeout=10)
+                    conn.connect()
+                    # The reply says "Connection: close", so http.client hands
+                    # the socket to the reply: keep it now, for stop().
+                    self.sock = conn.sock
+                    self.sock.settimeout(None)  # quiet for minutes is normal
+                    conn.request("GET", "/api/v1/debug/log")
+                    reply = conn.getresponse()
+                    self.connections += 1
+                    while not self.stop_flag.is_set():
+                        chunk = reply.read1(4096)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        out.flush()
+                        self.bytes += len(chunk)
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    if conn is not None:
+                        conn.close()
+                if not self.stop_flag.is_set():
                     time.sleep(1)  # the device rebooted or the link dropped
 
     def stop(self):
+        import socket
         self.stop_flag.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         self.thread.join(timeout=5)
 
     def text(self) -> str:
@@ -183,3 +206,72 @@ def run_program(api: Api, name: str, timeout: float,
         time.sleep(0.5)
     return {"ok": False, "exit_code": None, "seconds": round(time.time() - started, 1),
             "detail": f"not finished after {timeout:.0f} s (the ST may have crashed)"}
+
+
+class SerialCapture:
+    """A serial port copied to a file, each line timestamped, while it runs:
+    the probe's UART (the firmware's DPRINTF console) or the Multi-device's
+    own USB CDC (the cartridge debug channel). When another program holds the
+    port (console.py watch opens it exclusively), what that program appends
+    to `held_log` during the run is copied instead."""
+
+    def __init__(self, name: str, port: str | None, baud: int, path: Path,
+                 held_log: Path | None = None):
+        import console  # tools/dev/console.py: port setup and line stamps
+        self.console = console
+        self.name, self.port, self.baud, self.path = name, port, baud, path
+        self.held_log = held_log
+        self.status = "not started"
+        self.stop_flag = threading.Event()
+        self.thread = None
+        self.held_from = None
+
+    def start(self):
+        if not self.port:
+            self.status = "no port found"
+            return self
+        try:
+            fd = self.console.open_port(self.port, self.baud)
+        except OSError as err:
+            if self.held_log and self.held_log.exists():
+                self.held_from = self.held_log.stat().st_size
+                self.status = f"{self.port} held by another reader: copied from {self.held_log.name}"
+            else:
+                self.status = f"{self.port}: {err.strerror or err}"
+            return self
+        self.status = f"{self.port} at {self.baud} baud"
+        self.thread = threading.Thread(target=self._run, args=(fd,), daemon=True)
+        self.thread.start()
+        return self
+
+    def _run(self, fd: int):
+        import os
+        import select
+        writer = self.console.LogWriter(str(self.path), mirror=False)
+        try:
+            while not self.stop_flag.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.5)
+                if not ready:
+                    continue
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break  # the port went away (device unplugged or reset)
+                if data:
+                    writer.write(data.decode("utf-8", errors="replace"))
+        finally:
+            os.close(fd)
+
+    def stop(self):
+        self.stop_flag.set()
+        if self.thread:
+            self.thread.join(timeout=5)
+        if self.held_from is not None:
+            with open(self.held_log, "rb") as src:
+                src.seek(self.held_from)
+                self.path.write_bytes(src.read())
+
+    def summary(self) -> dict:
+        size = self.path.stat().st_size if self.path.exists() else 0
+        return {"channel": self.name, "source": self.status, "file": self.path.name,
+                "bytes": size}

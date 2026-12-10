@@ -154,8 +154,12 @@ tools/dev/device_check.py --host 127.0.0.1:8080 --no-swd --machine emumd-st --ru
 Uploads each program to the card, runs it through the Runner and judges it with nobody watching
 the ST: its exit code (the test programs exit with their number of failed checks), then its report
 file (`<STEM>.LOG`) fetched from the card, then the health report before and after (a reboot, a
-crash or a ROM3 overrun fails the step). The debug channel is recorded in `debug.txt`; it can lose
-bytes, so it only explains a program that died before writing its report. `--rounds N` runs the
+crash or a ROM3 overrun fails the step). The three debug channels are recorded for the whole run,
+each in its own file: the HTTP debug stream (`debug.txt`), the probe's UART with the firmware's
+`DPRINTF` console (`console.txt`, `debug` builds) and the Multi-device's USB CDC (`usbcdc.txt`).
+The UART and USB CDC ports are found by their USB names (`--uart`, `--cdc` to give them, and
+`--no-serial` for EmuMD, which has neither). When `console.py watch` already holds the UART, what
+it logs during the run is copied instead. They explain a failure; they do not decide one. `--rounds N` runs the
 programs N times in a row, `--during` repeats a sidecart command beside each one, as in
 `emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
 then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets

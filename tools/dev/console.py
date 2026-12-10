@@ -58,6 +58,13 @@ def log_path(args: argparse.Namespace) -> str:
 
 def find_probe_port() -> str | None:
     """Return the Debug Probe's UART callout device from the USB registry."""
+    return find_usb_port(PROBE_PRODUCT)
+
+
+def find_usb_port(product_name: str) -> str | None:
+    """The callout device of the first USB serial port whose product name
+    contains `product_name` ("Debug Probe"; "Pico" for an RP2040's own USB
+    CDC)."""
     try:
         out = subprocess.run(
             ["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"],
@@ -71,7 +78,7 @@ def find_probe_port() -> str | None:
             product = m.group(1)
             continue
         m = re.search(r'"IOCalloutDevice" = "([^"]*)"', line)
-        if m and PROBE_PRODUCT in product:
+        if m and product_name in product:
             return m.group(1)
     return None
 

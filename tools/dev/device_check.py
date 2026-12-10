@@ -10,12 +10,14 @@ comes from what the device reports, never from someone watching the ST:
     and FAIL lines;
   - the health report before and after each program: a reboot, a crash or an
     overrun of the ROM3 command ring fails the step;
-  - the debug channel, recorded for the record (debug.txt).
+  - the three debug channels, recorded for the whole run: the HTTP debug
+    stream (debug.txt), the probe's UART console (console.txt) and the
+    Multi-device's USB CDC (usbcdc.txt).
 
 With the Debug Probe it also reads which machine the cartridge is in (the
 _MCH cookie the ST publishes in shared variable 0); without it, give
 --machine. Everything is written to tools/dev/logs/device/<time>-<machine>/
-(report.json, the program reports, debug.txt), and the exit code is the number
+(report.json, the program reports, the three channels), and the exit code is the number
 of failed steps. A step that was not run is reported as skipped, never as a
 pass.
 
@@ -113,6 +115,35 @@ class Check:
         thread.start()
         return stop, thread, calls
 
+    def start_channels(self):
+        """The three debug channels, each to its own file for the whole run:
+        the HTTP debug stream (debug.txt), the probe's UART console
+        (console.txt) and the Multi-device's USB CDC (usbcdc.txt)."""
+        import console
+        self.http_channel = st_programs.DebugCapture(self.api, self.work / "debug.txt").start()
+        self.serial = []
+        if not self.args.no_serial:
+            self.serial.append(st_programs.SerialCapture(
+                "uart console", self.args.uart or console.find_probe_port(), 921600,
+                self.work / "console.txt", held_log=Path(console.LOG_DEFAULT)).start())
+            self.serial.append(st_programs.SerialCapture(
+                "usb cdc", self.args.cdc or console.find_usb_port("Pico"), 115200,
+                self.work / "usbcdc.txt").start())
+        for cap in self.serial:
+            print(f"  {cap.name}: {cap.status}")
+
+    def stop_channels(self):
+        time.sleep(1)
+        self.http_channel.stop()
+        for cap in self.serial:
+            cap.stop()
+        source = "/api/v1/debug/log"
+        if self.http_channel.connections != 1:
+            source += f" ({self.http_channel.connections} connections: lines sent between them are missing)"
+        self.channels = [{"channel": "http debug stream", "source": source,
+                          "file": "debug.txt", "bytes": self.http_channel.bytes}]
+        self.channels += [cap.summary() for cap in self.serial]
+
     def run(self) -> int:
         try:
             ping = self.api.get("/api/v1/ping")
@@ -129,6 +160,14 @@ class Check:
               f" ({'debug' if health.get('debug') else 'release'}), machine {self.machine}"
               f"{'' if machine else ' (give --machine, or connect the probe)'}")
         print(f"report: {self.work.relative_to(ROOT)}")
+        self.start_channels()
+        try:
+            return self.checks(health)
+        finally:
+            self.stop_channels()
+            self.write_report()
+
+    def checks(self, health: dict) -> int:
 
         if "transfer" in self.args.check:
             self.check_transfer()
@@ -209,21 +248,16 @@ class Check:
                   f"run accepted after {back:.1f} s" if codes[-1] == 202 else f"answered {codes[-1]}")
 
     def run_programs(self, health):
-        capture = st_programs.DebugCapture(self.api, self.work / "debug.txt").start()
-        try:
-            for prog, _ in self.programs():
-                status = self.api.put_file(prog.name, prog.read_bytes())
-                if not self.step(f"upload {prog.name}", "pass" if status in (200, 201) else "fail",
-                                 f"{prog.stat().st_size} bytes, HTTP {status}"):
+        for prog, _ in self.programs():
+            status = self.api.put_file(prog.name, prog.read_bytes())
+            if not self.step(f"upload {prog.name}", "pass" if status in (200, 201) else "fail",
+                             f"{prog.stat().st_size} bytes, HTTP {status}"):
+                return
+        for rnd in range(1, self.args.rounds + 1):
+            for prog, expect in self.programs():
+                health = self.run_one(prog, expect, rnd, health)
+                if health is None:
                     return
-            for rnd in range(1, self.args.rounds + 1):
-                for prog, expect in self.programs():
-                    health = self.run_one(prog, expect, rnd, health)
-                    if health is None:
-                        return
-        finally:
-            time.sleep(1)
-            capture.stop()
 
     def run_one(self, prog: Path, expect: int, rnd: int, health_before: dict):
         name = f"run {prog.name}" + (f" #{rnd}" if self.args.rounds > 1 else "")
@@ -268,14 +302,21 @@ class Check:
                 self.step(f"run {prog.name}", "skipped", "not reached")
         failed = sum(s["result"] == "fail" for s in self.steps)
         skipped = sum(s["result"] == "skipped" for s in self.steps)
-        report = {"host": self.args.host, "machine": self.machine, "build": self.build,
-                  "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": self.steps,
-                  "failed": failed, "skipped": skipped}
-        (self.work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         verdict = "PASS" if failed == 0 and skipped == 0 else "FAIL" if failed else "INCOMPLETE"
         print(f"\n{verdict}  {self.machine}: {len(self.steps)} steps, {failed} failed, "
               f"{skipped} skipped  ({self.work.relative_to(ROOT)})")
         return failed + skipped
+
+    def write_report(self):
+        failed = sum(s["result"] == "fail" for s in self.steps)
+        skipped = sum(s["result"] == "skipped" for s in self.steps)
+        report = {"host": self.args.host, "machine": self.machine, "build": self.build,
+                  "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": self.steps,
+                  "failed": failed, "skipped": skipped,
+                  "channels": getattr(self, "channels", [])}
+        (self.work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        for ch in report["channels"]:
+            print(f"  {ch['channel']:18} {ch['bytes']:>8} bytes  {ch['file']}  ({ch['source']})")
 
 
 def main() -> int:
@@ -297,6 +338,11 @@ def main() -> int:
                     "runner reset, then run refused until the Runner is back (repeatable)")
     ap.add_argument("--machine", help="name the machine (default: read over the probe)")
     ap.add_argument("--no-swd", action="store_true", help="do not use the Debug Probe")
+    ap.add_argument("--no-serial", action="store_true",
+                    help="capture neither the UART console nor USB CDC (EmuMD has neither)")
+    ap.add_argument("--uart", metavar="PORT", help="the probe's UART (default: found by name)")
+    ap.add_argument("--cdc", metavar="PORT",
+                    help="the Multi-device's USB CDC (default: the USB port named Pico)")
     ap.add_argument("--http-timeout", type=float, default=10, metavar="SECONDS")
     args = ap.parse_args()
     if not args.run and not args.check:
