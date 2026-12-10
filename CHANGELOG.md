@@ -120,6 +120,22 @@ Thank you all.
 - **Addresses are checked as you type them**, and the app's settings can no
   longer overwrite the Booster's.
 
+### Known limitations
+
+- **GEMDRIVE keeps at most 8 files and 16 searches open at once.** A ninth
+  file answers ENHNDL; a seventeenth search drops the oldest one still in
+  progress, whose next `Fsnext` then ends with EFILNF.
+- **A GEMDRIVE call made from an interrupt or a critical-error handler**,
+  while a program's own GEMDRIVE call is in progress, spoils that call.
+- **Uploads over Wi-Fi run at about 75 KB/s** (downloads at about 500 KB/s),
+  as in v1.1.0.
+- **After the Multi-device alone restarts** (a new firmware, or power from
+  USB while the Atari stays on), reset the Atari before `[G]` or `[U]`: the
+  menu asks for it, and debug output is not captured until then.
+- v1.1.0's warning about heavy tracing under `runner exec` no longer applies:
+  HELLODBG, about 14 KB of debug output a run, ran 200 times through `exec`
+  without a crash.
+
 ### For developers
 
 - **The firmware runs in Hatari.** [EmuMD](https://github.com/neilrackett/emumd),

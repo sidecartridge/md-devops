@@ -35,10 +35,15 @@ tools/dev/flash.sh debug                      # build out of tree, flash, verify
 python3 tools/dev/swd.py text                 # the setup menu as text
 python3 tools/dev/swd.py crash                # why the RP last rebooted
 python3 tools/dev/smoke.py --json smoke.json  # end-to-end hardware check
+tools/dev/device_gate.py --host <ip>          # the release gate's device checks, [U] then [G]
+tools/dev/device_check.py --run PROG.TOS      # one ST test program on the device, judged
+# Never press SELECT from the probe on someone's device: it can erase settings.
 
 # Without hardware: the firmware in Hatari with EmuMD (see emu/README.md)
 tools/dev/build_hatari_fork.sh                # once: EmuMD's Hatari
 tools/dev/emu_check.py                        # boot ST / STE / Mega STE, check GEMDRIVE, HTTP, Runner
+tools/dev/check.sh                            # every check that needs no device, one exit code
+emu/tests/run.py                              # the firmware's unit tests
 ```
 
 ## 3. Build Notes & Gotchas
