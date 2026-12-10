@@ -68,6 +68,7 @@ python3 tools/dev/swd.py verify tools/dev/builds/debug/rp.elf    # flash identic
 python3 tools/dev/swd.py build-id                                # which build is on the RP?
 python3 tools/dev/swd.py read 0x2003e0c0 8000 fb.bin             # dump memory
 python3 tools/dev/swd.py program tools/dev/builds/debug/rp.elf   # flash through the probe
+python3 tools/dev/swd.py reset                                   # restart the RP from its flash
 python3 tools/dev/swd.py screen menu.png                         # the setup menu as the ST shows it
 python3 tools/dev/swd.py shared                                  # sentinel, token, shared variables
 python3 tools/dev/swd.py resume                                  # release cores a debugger left halted
@@ -141,6 +142,61 @@ own `haltCountdown` flag, so only the cold boot, the `[G]` desktop and file copy
 ST to `[U]` still need a person (`--manual`; they are skipped otherwise). The mailbox commands need
 a `debug` build. `--json` writes the results with the build ID and the console log since the last
 boot.
+
+## ST test programs on the device: `device_check.py`
+
+```bash
+tools/dev/device_check.py --run target/atarist/test/gemdos-io/dist/GDTEST.TOS --rounds 3
+tools/dev/device_check.py --host 192.168.1.50 \
+    --run target/atarist/test/io-stress/dist/IOSTRESS.TOS --during "runner adv meminfo"
+tools/dev/device_check.py --host 127.0.0.1:8080 --no-swd --machine emumd-st --run ...   # EmuMD
+```
+
+Uploads each program to the card, runs it through the Runner and judges it with nobody watching
+the ST: its exit code (the test programs exit with their number of failed checks), then its report
+file (`<STEM>.LOG`) fetched from the card, then the health report before and after (a reboot, a
+crash or a ROM3 overrun fails the step). The three debug channels are recorded for the whole run,
+each in its own file: the HTTP debug stream (`debug.txt`), the probe's UART with the firmware's
+`DPRINTF` console (`console.txt`, `debug` builds) and the Multi-device's USB CDC (`usbcdc.txt`).
+The UART and USB CDC ports are found by their USB names (`--uart`, `--cdc` to give them, and
+`--no-serial` for EmuMD, which has neither). When `console.py watch` already holds the UART, what
+it logs during the run is copied instead. They explain a failure; they do not decide one. `--rounds N` runs the
+programs N times in a row, `--during` repeats a sidecart command beside each one, as in
+`emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
+then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
+the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
+then accepted. `--check locked` runs `HOLDOPEN.TOS`
+(`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
+download and a delete of it answer 409 meanwhile and work once it has closed (on the device only:
+EmuMD's card keeps no locks). `CONTERM.TOS` (`target/atarist/test/conterm`) fails when conterm's
+bit 3 is still set after the setup menu, which made every key carry the shift state.
+
+With the Debug Probe it names the machine from the `_MCH` cookie the ST publishes (shared variable
+0); without it, `--machine`. Results go to `tools/dev/logs/device/<time>-<machine>/`
+(`report.json`, each program's report, `debug.txt`); the exit code counts failed and skipped steps,
+and a step not run is never a pass. The Runner must be started first (`[U]`, or `[G]` with the
+GEMDRIVE Runner once `DEVOPS.ACC` has reported in). The same checks run against an EmuMD session
+kept up with `emu_check.py --keep`, which serves the same API. Like `smoke.py`, it is this app's
+own, not one of the portable tools. The running and judging is in `st_programs.py`.
+
+## The gate on one machine: `device_gate.py`
+
+```bash
+tools/dev/device_gate.py --host 192.168.1.66            # [U] and [G], the full set
+tools/dev/device_gate.py --host 192.168.1.66 --flash    # flash the debug build first
+tools/dev/device_gate.py --modes g --quick              # [G] only, one round, no IOSTRESS
+```
+
+The release gate's device checks for the machine the cartridge is in, in one command. For each
+mode it brings the device to the setup menu (restarting the RP over the probe when a mode is
+running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, LOADTEST,
+HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
+`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), then reset-then-run. The only
+thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
+key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
+probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
+check's report. Needs a `debug` build (the probe's key and countdown commands use its mailbox)
+and the test programs built. This app's own, like `device_check.py`.
 
 ## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
 

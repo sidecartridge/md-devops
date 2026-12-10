@@ -5,10 +5,11 @@
 #
 #   1. cli/test_sidecart.py    the host CLI's unit tests
 #   2. emu/tests/run.py        the firmware's unit tests, built for this computer
-#   3. tools/dev/emu_check.py  the ST's test programs in EmuMD: LOADTEST and
-#                              GDTEST on an ST, an STE and a Mega STE under
-#                              [U] and [G], and on TOS 1.00 and 1.02; IOSTRESS
-#                              with a Runner command repeated beside it
+#   3. tools/dev/emu_check.py  the ST's test programs in EmuMD: LOADTEST,
+#                              GDTEST and CONTERM on an ST, an STE and a Mega
+#                              STE under [U] and [G], and LOADTEST and GDTEST
+#                              on TOS 1.00 and 1.02; IOSTRESS with a Runner
+#                              command repeated beside it
 #
 # 3 rebuilds the cartridge and the test programs first (stcmd, so Docker), and
 # needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about half an
@@ -54,7 +55,7 @@ step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
 if [ "$quick" -eq 0 ]; then
   # First, so the firmware the next steps build carries this cartridge.
   step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
-  for t in gemdos-io loader io-stress; do
+  for t in gemdos-io loader io-stress conterm hold-open; do
     step "test program: $t" "target/atarist/test/$t/build.sh"
   done
 fi
@@ -65,11 +66,12 @@ if [ "$quick" -eq 0 ]; then
   G=target/atarist/test/gemdos-io/dist/GDTEST.TOS
   L=target/atarist/test/loader/dist/LOADTEST.TOS
   I=target/atarist/test/io-stress/dist/IOSTRESS.TOS
+  C=target/atarist/test/conterm/dist/CONTERM.TOS
   # Each program more than once: some faults need a second or third launch.
   step "ST, STE, Mega STE under [U]" \
-    emu --machine all --run "$L@0" --run "$G@0" --run "$G@0" --run "$G@0" --reset warm
+    emu --machine all --run "$L@0" --run "$G@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
   step "ST, STE, Mega STE under [G]" \
-    emu --machine all --mode g --run "$L@0" --run "$G@0"
+    emu --machine all --mode g --run "$L@0" --run "$G@0" --run "$C@0"
   step "TOS 1.00" emu --machine st100 --run "$L@0" --run "$L@0" --run "$G@0"
   step "TOS 1.02" emu --machine st102 --run "$L@0" --run "$L@0" --run "$G@0"
   step "IOSTRESS beside a Runner command" \
