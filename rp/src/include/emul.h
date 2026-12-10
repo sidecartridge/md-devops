@@ -95,6 +95,19 @@ void emul_recordRunnerAccessoryAttached(void);
 bool emul_isRunnerBusy(void);
 
 /**
+ * @brief An Advanced Runner command is about to replace `sentinel` in the
+ *        cartridge sentinel: keep a foreground command still waiting there.
+ */
+void emul_recordRunnerAdvSent(uint32_t sentinel);
+
+/**
+ * @brief What to put in the sentinel once an Advanced Runner command is
+ *        answered: the foreground command it replaced, if that is still the
+ *        one in flight, else 0. Forgets it either way.
+ */
+uint32_t emul_takeRunnerDisplaced(void);
+
+/**
  * @brief Most-recent Runner command the RP submitted (for
  *        GET /api/v1/runner). Returns RUNNER_LAST_NONE if no
  *        Runner command has been issued in this boot.

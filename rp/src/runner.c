@@ -125,7 +125,8 @@ static void __not_in_flash_func(runner_command_cb)(
               (unsigned long)snap.phystop, (unsigned)snap.bank0_kb,
               (unsigned)snap.bank1_kb);
       emul_recordRunnerMeminfoDone(&snap, now_ms);
-      SEND_COMMAND_TO_DISPLAY(0);
+      // Put back a foreground command this one replaced (emul.c).
+      SEND_COMMAND_TO_DISPLAY(emul_takeRunnerDisplaced());
       return;
     }
     case RUNNER_ADV_CMD_DONE_JUMP: {
@@ -134,7 +135,8 @@ static void __not_in_flash_func(runner_command_cb)(
       // — without this, every next ISR would re-read RUNNER_ADV_CMD_JUMP
       // and re-jump in an infinite loop.
       DPRINTF("Runner: ADV JUMP done — clearing sentinel\n");
-      SEND_COMMAND_TO_DISPLAY(0);
+      // Put back a foreground command this one replaced (emul.c).
+      SEND_COMMAND_TO_DISPLAY(emul_takeRunnerDisplaced());
       return;
     }
     case RUNNER_ADV_CMD_DONE_LOAD_CHUNK: {
@@ -142,7 +144,8 @@ static void __not_in_flash_func(runner_command_cb)(
       // out of APP_FREE into RAM. Clear the sentinel and flip the
       // chunk-ack flag the streaming HTTP handler is spinning on.
       DPRINTF("Runner: ADV LOAD CHUNK done\n");
-      SEND_COMMAND_TO_DISPLAY(0);
+      // Put back a foreground command this one replaced (emul.c).
+      SEND_COMMAND_TO_DISPLAY(emul_takeRunnerDisplaced());
       emul_recordRunnerAdvLoadAck();
       return;
     }

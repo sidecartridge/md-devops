@@ -208,6 +208,44 @@ void emul_recordRunnerAccessoryAttached(void) {
 }
 bool emul_isRunnerBusy(void) { return runnerBusy; }
 
+// The Advanced Runner's commands share the cartridge sentinel with the
+// foreground ones. A foreground command waits there until the ST reads it,
+// which in TSR mode is the accessory's next turn: an Advanced Runner command
+// sent in between replaced it, and when that was answered the RP cleared the
+// sentinel, so the command was lost and the Runner stayed busy for good.
+// What it replaced is kept, with the start time of the command in flight,
+// and put back once the Advanced Runner command is answered.
+static uint32_t runnerDisplaced = 0;
+static uint32_t runnerDisplacedStartedMs = 0;
+
+static bool isForegroundCommand(uint32_t command) {
+  return command == RUNNER_CMD_EXECUTE || command == RUNNER_CMD_CD ||
+         command == RUNNER_CMD_RES || command == RUNNER_CMD_LOAD ||
+         command == RUNNER_CMD_EXEC || command == RUNNER_CMD_UNLOAD;
+}
+
+void emul_recordRunnerAdvSent(uint32_t sentinel) {
+  if (isForegroundCommand(sentinel) && runnerBusy) {
+    runnerDisplaced = sentinel;
+    runnerDisplacedStartedMs = runnerLastStartedMs;
+  } else if ((sentinel & 0xFF00u) != APP_RUNNER_VBL) {
+    // Another Advanced Runner command still waiting keeps what it replaced.
+    runnerDisplaced = 0;
+  }
+}
+
+uint32_t emul_takeRunnerDisplaced(void) {
+  // Put back only while that command is still the one in flight: once it
+  // has finished, the ST has read it, and putting it back would run it again.
+  uint32_t command = (runnerDisplaced != 0 && runnerBusy &&
+                      runnerLastFinishedMs == 0 &&
+                      runnerLastStartedMs == runnerDisplacedStartedMs)
+                         ? runnerDisplaced
+                         : 0;
+  runnerDisplaced = 0;
+  return command;
+}
+
 runner_last_command_t emul_getRunnerLastCommand(void) {
   return runnerLastCommand;
 }
@@ -230,6 +268,7 @@ uint32_t emul_getRunnerLastFinishedMs(void) { return runnerLastFinishedMs; }
 // accessory goes down with GEM.
 static void forgetStSession(void) {
   runnerBusy = false;
+  runnerDisplaced = 0;
   runnerCwd[0] = '\0';
   runnerCwdPrev[0] = '\0';
   runnerLastHasCdErrno = false;
