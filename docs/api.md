@@ -267,6 +267,59 @@ python3 cli/sidecart.py health
 
 ---
 
+### `GET /api/v1/system/machine` — the Atari and its TOS
+
+What the ST told the cartridge about itself when it last booted: the
+machine, the TOS that booted, and its memory. The ST sends it on every
+boot (cold or warm), before the setup menu shows; the firmware forgets it
+when the RP restarts, so after a flash or a power cycle of the Multi-device
+alone it answers `checked_in: false` until the ST is reset.
+
+**Response (200 OK)**, a Mega ST on TOS 1.04:
+```json
+{
+  "ok": true,
+  "checked_in": true,
+  "mch": "0x00000000",
+  "machine": "st",
+  "tos": { "version": "1.04", "date": "1989-04-06", "country": 3, "pal": true },
+  "phystop": 1048576,
+  "ram_kb": 1024,
+  "phystop_mismatch": false,
+  "screen_base": 1015808
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `checked_in` | `false` until the ST has booted since the RP started; every other field is then `null`. |
+| `mch` | The `_MCH` cookie, as the ST has it. TOS 1.00 to 1.04 have no cookie jar and give `0x00000000`. |
+| `machine` | The family the cookie names: `st`, `ste`, `megaste`, `tt` or `falcon`; `null` for a value not in that list. `st` is every machine with `_MCH` 0: an ST, a Mega ST, or an STE on a TOS without a cookie jar. |
+| `tos.version` | `os_version` from the OS header of the TOS that booted, e.g. `"1.04"`, `"2.06"`. |
+| `tos.date` | `os_date`, the TOS build date, as `YYYY-MM-DD`. |
+| `tos.country` | The country number in `os_conf` (`os_conf >> 1`), as TOS numbers them (3 is the UK). |
+| `tos.pal` | Bit 0 of `os_conf`: `true` for a PAL TOS, `false` for NTSC. |
+| `tos` | `null` if the ST checked in but its TOS details did not arrive (they are sent right after, in a command of their own). |
+| `phystop` | `_phystop` (`$42E`): the top of ST RAM as TOS sees it. |
+| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`); `null` when the configuration is not one the firmware knows. |
+| `phystop_mismatch` | `true` when `phystop` and `ram_kb` disagree, the sign of a program that lowered `_phystop` and survived a warm reset (the menu shows `(!)`): power-cycle the ST. |
+| `screen_base` | The screen's address (XBIOS `Logbase`) at boot. |
+
+**`curl`**:
+```sh
+curl http://sidecart.local/api/v1/system/machine
+```
+
+**`sidecart`**:
+```sh
+python3 cli/sidecart.py machine
+python3 cli/sidecart.py machine --json
+```
+
+`HEAD` is also accepted and returns the same headers with no body.
+
+---
+
 ### `GET /api/v1/gemdrive/volume` — SD card capacity
 
 **Success** (`200`):

@@ -228,6 +228,62 @@ def _health_payload(**overrides: object) -> dict:
     return payload
 
 
+class MachineTests(unittest.TestCase):
+    """`sidecart machine` — GET /api/v1/system/machine."""
+
+    def setUp(self) -> None:
+        self.server = _FakeServer()
+        self.addCleanup(self.server.close)
+
+    def _set_response(self, status: int, payload: dict) -> None:
+        self.server.state.next_status = status
+        self.server.state.next_body = json.dumps(payload).encode("utf-8")
+        self.server.state.next_headers = {"Content-Type": "application/json"}
+
+    def test_machine_with_tos(self) -> None:
+        self._set_response(200, {
+            "ok": True, "checked_in": True, "mch": "0x00000000", "machine": "st",
+            "tos": {"version": "1.04", "date": "1989-04-06", "country": 3, "pal": True},
+            "phystop": 1048576, "ram_kb": 1024, "phystop_mismatch": False,
+            "screen_base": 1015808})
+        code, out, err = _run_cli(["--host", self.server.host, "machine"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(err, "")
+        self.assertEqual(self.server.state.last_path, "/api/v1/system/machine")
+        for text in ("st (_MCH 0x00000000)", "1.04 of 1989-04-06, country 3, PAL",
+                     "0x100000, 1024 KB in the banks", "0x0F8000"):
+            self.assertIn(text, out)
+        self.assertNotIn("(!)", out)
+
+    def test_machine_not_checked_in(self) -> None:
+        self._set_response(200, {
+            "ok": True, "checked_in": False, "mch": None, "machine": None, "tos": None,
+            "phystop": None, "ram_kb": None, "phystop_mismatch": None, "screen_base": None})
+        code, out, _err = _run_cli(["--host", self.server.host, "machine"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertIn("reset the ST", out)
+
+    def test_machine_unknown_cookie_no_tos_and_mismatch(self) -> None:
+        self._set_response(200, {
+            "ok": True, "checked_in": True, "mch": "0x00050000", "machine": None,
+            "tos": None, "phystop": 4194304, "ram_kb": 1024, "phystop_mismatch": True,
+            "screen_base": 4161536})
+        code, out, _err = _run_cli(["--host", self.server.host, "machine"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertIn("unknown (_MCH 0x00050000)", out)
+        self.assertIn("TOS             : not reported", out)
+        self.assertIn("(!)", out)
+
+    def test_machine_json(self) -> None:
+        payload = {"ok": True, "checked_in": False, "mch": None, "machine": None,
+                   "tos": None, "phystop": None, "ram_kb": None,
+                   "phystop_mismatch": None, "screen_base": None}
+        self._set_response(200, payload)
+        code, out, _err = _run_cli(["--host", self.server.host, "--json", "machine"])
+        self.assertEqual(code, sidecart.EXIT_OK)
+        self.assertEqual(json.loads(out), payload)
+
+
 class HealthTests(unittest.TestCase):
     """`sidecart health` — GET /api/v1/system/health."""
 

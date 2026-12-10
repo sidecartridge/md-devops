@@ -720,6 +720,43 @@ static void test_search(void) {
   CHECK_INT(answer_word(GEMDRIVE_DTA_F_FOUND_OFFSET), EPTHNF);
 }
 
+/* The ST's boot check-in, HELLO, then which TOS booted. HELLO resets the
+ * session, so this runs last. */
+static void test_machine(void) {
+  gemdrive_machine_t m;
+  CHECK(!gemdrive_getMachine(&m));
+  CHECK(!m.checkedIn);
+  CHECK(!m.tosKnown);
+
+  args(0x000F8000u, 0x00100000u, 1024, 0x00000000u); /* screen, phystop, KB, _MCH */
+  send(GEMDRIVE_CMD_HELLO);
+  CHECK(gemdrive_getMachine(&m));
+  CHECK_INT(m.screenBase, 0x000F8000u);
+  CHECK_INT(m.phystop, 0x00100000u);
+  CHECK_INT(m.totalRamKb, 1024);
+  CHECK(!m.phystopMismatch);
+  CHECK_INT(m.machine, 0);
+  CHECK(!m.tosKnown); /* HELLO alone says nothing of TOS */
+
+  args(0x01040007u, 0x04061989u, 0, 0); /* os_version << 16 | os_conf, os_date */
+  send(GEMDRIVE_CMD_TOS);
+  CHECK(gemdrive_getMachine(&m));
+  CHECK(m.tosKnown);
+  CHECK_INT(m.tosVersion, 0x0104);
+  CHECK_INT(m.tosConf, 0x0007);
+  CHECK_INT(m.tosDate, 0x04061989u);
+
+  /* The next boot may be another TOS, or another machine: HELLO forgets
+   * the TOS until it is sent again. */
+  args(0x003F8000u, 0x00400000u, 1024, 0x00010010u);
+  send(GEMDRIVE_CMD_HELLO);
+  CHECK(gemdrive_getMachine(&m));
+  CHECK(!m.tosKnown);
+  CHECK_INT(m.tosVersion, 0);
+  CHECK_INT(m.machine, 0x00010010u);
+  CHECK(m.phystopMismatch); /* 4 MB said, 1 MB in the banks */
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   unit_card_dir("devops");
@@ -756,5 +793,6 @@ int main(int argc, char **argv) {
   test_paths();
   test_seek_read();
   test_search();
+  test_machine();
   return UNIT_RESULT();
 }

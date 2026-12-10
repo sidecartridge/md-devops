@@ -47,6 +47,7 @@ Exit codes:
 Examples:
     python3 cli/sidecart.py ping
     python3 cli/sidecart.py health
+    python3 cli/sidecart.py machine
     SIDECART_HOST=192.168.1.42 python3 cli/sidecart.py gemdrive ls /games
     python3 cli/sidecart.py gemdrive get FILE.TOS -r
     python3 cli/sidecart.py gemdrive put LOCAL.PRG -f
@@ -270,6 +271,45 @@ def _describe_reset(reset: dict) -> str:
             line += f"  lr={reset['lr']}"
         return line + f"  sp={reset.get('sp') or '?'}"
     return reason
+
+
+def cmd_machine(args: argparse.Namespace) -> int:
+    """GET /api/v1/system/machine — the Atari the cartridge is in, and its TOS."""
+    url = base_url(args.host) + "/api/v1/system/machine"
+    try:
+        status, parsed, raw = request_json("GET", url)
+    except urllib.error.URLError as exc:
+        print(f"error: cannot reach {url}: {exc.reason}", file=sys.stderr)
+        return EXIT_NETWORK
+
+    if status != 200 or parsed is None or parsed.get("ok") is not True:
+        return _reply_error(parsed, raw, status)
+
+    if args.json:
+        json.dump(parsed, sys.stdout, separators=(",", ":"))
+        sys.stdout.write("\n")
+        return EXIT_OK
+    if args.quiet:
+        return EXIT_OK
+
+    if not parsed.get("checked_in"):
+        print("the ST has not checked in since the device started: reset the ST")
+        return EXIT_OK
+    machine = parsed.get("machine") or "unknown"
+    print(f"machine         : {machine} (_MCH {parsed.get('mch', '?')})")
+    tos = parsed.get("tos")
+    if tos:
+        tv = "PAL" if tos.get("pal") else "NTSC"
+        print(f"TOS             : {tos.get('version', '?')} of {tos.get('date', '?')}, "
+              f"country {tos.get('country', '?')}, {tv}")
+    else:
+        print("TOS             : not reported")
+    ram = parsed.get("ram_kb")
+    mismatch = "  (!) TOS and the MMU disagree" if parsed.get("phystop_mismatch") else ""
+    print(f"phystop         : 0x{parsed.get('phystop', 0):06X}"
+          f"{f', {ram} KB in the banks' if ram else ''}{mismatch}")
+    print(f"screen          : 0x{parsed.get('screen_base', 0):06X}")
+    return EXIT_OK
 
 
 def cmd_health(args: argparse.Namespace) -> int:
@@ -1472,6 +1512,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "health",
         help="Device health: heap, stack, last reset reason, drops.")
+    sub.add_parser(
+        "machine",
+        help="The Atari the cartridge is in: machine, TOS version, RAM.")
 
     # File/folder management verbs grouped under
     # `gemdrive` so they nest at the same depth as `runner` and
@@ -1645,6 +1688,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "ping": cmd_ping,
         "health": cmd_health,
+        "machine": cmd_machine,
     }
     if args.cmd == "gemdrive":
         # File/folder verbs grouped under

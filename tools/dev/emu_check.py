@@ -9,6 +9,8 @@ reachable from this computer and checks, in order:
 
   gemdrive   the firmware has its GEMDRIVE folder ready
   http       the HTTP API answers GET /api/v1/ping
+  machine    GET /api/v1/system/machine names the machine and the TOS it
+             booted, as the TOS image's own OS header says
   runner     the boot countdown has started the Runner on the ST
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
              goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
@@ -33,11 +35,13 @@ Usage:
   tools/dev/emu_check.py --no-build --keep 30     keep each run up 30 s more
 """
 import argparse
+import json
 import os
 import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -63,6 +67,24 @@ EXTRA_MACHINES = {
     "st102": ("st", "emu/tos/tos102uk.img"),
 }
 FIRST_PORT = 8080
+# The family GET /api/v1/system/machine should name for each (Hatari sets
+# the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
+EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
+                    "st100": "st", "st102": "st"}
+
+
+def tos_header(image: Path) -> dict:
+    """What the endpoint should say of a TOS image, read from its own OS
+    header: os_version ($02), os_date ($18, BCD MMDDYYYY), os_conf ($1C)."""
+    data = image.read_bytes()[:0x20]
+    version, = struct.unpack_from(">H", data, 0x02)
+    date, = struct.unpack_from(">I", data, 0x18)
+    conf, = struct.unpack_from(">H", data, 0x1C)
+    return {"version": f"{version >> 8:X}.{version & 0xFF:02X}",
+            "date": f"{date & 0xFFFF:04X}-{date >> 24:02X}-{(date >> 16) & 0xFF:02X}",
+            "country": conf >> 1, "pal": bool(conf & 1)}
+
+
 # ST keyboard scancodes of the letters, for keys on the setup menu.
 SCANCODES = dict(zip("qwertyuiop", range(0x10, 0x1A)))
 SCANCODES.update(zip("asdfghjkl", range(0x1E, 0x27)))
@@ -212,6 +234,7 @@ class Run:
                 print(f"    {err}")
         if not self.record("http", ok, f"port {self.port}"):
             return
+        self.check_machine()
         if self.args.mode == "g":
             # The menu is up once the app loop runs; [G] before the countdown.
             ok = self.wait_log("Start the app loop here", 60)
@@ -254,6 +277,31 @@ class Run:
             return
         self.run_programs()
         self.reset()
+
+    def check_machine(self):
+        """The ST's check-in, as the API reports it, against the TOS image."""
+        _, tos_image = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        want = tos_header(ROOT / tos_image)
+        got, end = {}, time.time() + 30
+        while time.time() < end:
+            try:
+                got = json.loads(self.http("/api/v1/system/machine"))
+            except (OSError, ValueError):
+                got = {}
+            if got.get("checked_in") and got.get("tos"):
+                break
+            time.sleep(1)
+        tos = got.get("tos") or {}
+        problems = [f"{key} {tos.get(key)!r}, the image says {value!r}"
+                    for key, value in want.items() if tos.get(key) != value]
+        if got.get("machine") != EXPECTED_MACHINE[self.machine]:
+            problems.append(f"machine {got.get('machine')!r} (_MCH {got.get('mch')}), "
+                            f"expected {EXPECTED_MACHINE[self.machine]!r}")
+        if not got.get("checked_in"):
+            problems = ["the ST never checked in"]
+        self.record("machine", not problems, "; ".join(problems) or
+                    f"{got.get('machine')}, TOS {tos.get('version')} of {tos.get('date')}, "
+                    f"country {tos.get('country')}, {'PAL' if tos.get('pal') else 'NTSC'}")
 
     def reset(self):
         if not self.args.reset:

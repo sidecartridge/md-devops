@@ -97,6 +97,14 @@ static bool gemdriveHelloLanded = false;
 static uint32_t gemdrivePhystop = 0;       // TOS-reported, raw
 static uint32_t gemdriveScreenmem = 0;     // logical screen base
 static bool gemdrivePhystopMismatch = false;
+static uint32_t gemdriveMachine = 0;     // _MCH
+static uint32_t gemdriveTotalRamKb = 0;  // from the MMU, 0 = unknown
+// The TOS that booted (GEMDRIVE_CMD_TOS), forgotten at every HELLO: a new
+// boot may be another TOS.
+static bool gemdriveTosKnown = false;
+static uint16_t gemdriveTosVersion = 0;
+static uint16_t gemdriveTosConf = 0;
+static uint32_t gemdriveTosDate = 0;
 
 // ---------------------------------------------------------------------------
 // aconfig helpers
@@ -1891,6 +1899,18 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
           (unsigned long)observed);
       return;
     }
+    case GEMDRIVE_CMD_TOS: {
+      uint32_t versionConf = TPROTO_GET_PAYLOAD_PARAM32(payload);
+      gemdriveTosDate = TPROTO_GET_NEXT32_PAYLOAD_PARAM32(payload);
+      gemdriveTosVersion = (uint16_t)(versionConf >> 16);
+      gemdriveTosConf = (uint16_t)versionConf;
+      gemdriveTosKnown = true;
+      DPRINTF("GEMDRIVE TOS: version %X.%02X, date %08lX, country %u, %s\n",
+              (unsigned)(gemdriveTosVersion >> 8), (unsigned)(gemdriveTosVersion & 0xFF),
+              (unsigned long)gemdriveTosDate, (unsigned)(gemdriveTosConf >> 1),
+              (gemdriveTosConf & 1u) ? "PAL" : "NTSC");
+      return;
+    }
     case GEMDRIVE_CMD_HELLO:
       break;
     default:
@@ -1928,6 +1948,9 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
   // reports.
   gemdrivePhystop = phystop;
   gemdriveScreenmem = screenBase;
+  gemdriveMachine = machine;
+  gemdriveTotalRamKb = totalRamKb;
+  gemdriveTosKnown = false;
   gemdrivePhystopMismatch =
       (totalRamKb != 0) &&
       (phystop != ((uint32_t)totalRamKb << 10));
@@ -2018,6 +2041,24 @@ bool __not_in_flash_func(gemdrive_getPhystop)(uint32_t *out_phystop, bool *out_m
   if (!gemdriveHelloLanded) return false;
   if (out_phystop != NULL) *out_phystop = gemdrivePhystop;
   if (out_mismatch != NULL) *out_mismatch = gemdrivePhystopMismatch;
+  return true;
+}
+
+bool gemdrive_getMachine(gemdrive_machine_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->checkedIn = gemdriveHelloLanded;
+  if (!gemdriveHelloLanded) return false;
+  out->machine = gemdriveMachine;
+  out->phystop = gemdrivePhystop;
+  out->totalRamKb = gemdriveTotalRamKb;
+  out->phystopMismatch = gemdrivePhystopMismatch;
+  out->screenBase = gemdriveScreenmem;
+  out->tosKnown = gemdriveTosKnown;
+  if (gemdriveTosKnown) {
+    out->tosVersion = gemdriveTosVersion;
+    out->tosConf = gemdriveTosConf;
+    out->tosDate = gemdriveTosDate;
+  }
   return true;
 }
 
