@@ -1,0 +1,785 @@
+/* The HTTP API, a whole request at a time: what each endpoint answers, as
+ * docs/api.md says it does. The server is given its requests as lwIP would
+ * give them, and what it sends is collected where lwIP would send it; there
+ * is no network in between (see "The network, faked").
+ * UNITS: rp/src/http_server.c
+ */
+#include "lwip/pbuf.h"
+#include "lwip/tcp.h"
+
+/* --- The network, faked ---------------------------------------------------
+ * The server's side of lwIP is a handful of calls. These take their place:
+ * what the server writes is appended to `sent`, and fills the connection's
+ * send buffer until the client "acknowledges" it (ack_all), as a real one
+ * does, so the server's sending in pieces is exercised too. */
+static err_t unit_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t len,
+                            u8_t flags);
+static err_t unit_tcp_output(struct tcp_pcb *pcb);
+static err_t unit_tcp_close(struct tcp_pcb *pcb);
+static void unit_tcp_abort(struct tcp_pcb *pcb);
+static void unit_tcp_recved(struct tcp_pcb *pcb, u16_t len);
+static u8_t unit_pbuf_free(struct pbuf *p);
+#define tcp_write unit_tcp_write
+#define tcp_output unit_tcp_output
+#define tcp_close unit_tcp_close
+#define tcp_abort unit_tcp_abort
+#define tcp_recved unit_tcp_recved
+#define pbuf_free unit_pbuf_free
+
+#include "http_server.c"
+
+#include "unit.h"
+
+#define SEND_BUFFER 2048u /* small, so that large answers go out in pieces */
+
+static struct tcp_pcb pcb;
+static char sent[70000];
+static size_t sentLen;
+static size_t unacked;
+static bool closed;
+
+static err_t unit_tcp_write(struct tcp_pcb *p, const void *data, u16_t len,
+                            u8_t flags) {
+  (void)flags;
+  if (len > p->snd_buf) return ERR_MEM;
+  if (sentLen + len < sizeof(sent)) {
+    memcpy(sent + sentLen, data, len);
+    sentLen += len;
+    sent[sentLen] = '\0';
+  }
+  p->snd_buf = (tcpwnd_size_t)(p->snd_buf - len);
+  unacked += len;
+  return ERR_OK;
+}
+static err_t unit_tcp_output(struct tcp_pcb *p) {
+  (void)p;
+  return ERR_OK;
+}
+static err_t unit_tcp_close(struct tcp_pcb *p) {
+  (void)p;
+  closed = true;
+  return ERR_OK;
+}
+static void unit_tcp_abort(struct tcp_pcb *p) {
+  (void)p;
+  closed = true;
+}
+static void unit_tcp_recved(struct tcp_pcb *p, u16_t len) {
+  (void)p;
+  (void)len;
+}
+static u8_t unit_pbuf_free(struct pbuf *p) {
+  (void)p;
+  return 1;
+}
+
+/* The client acknowledges all it was sent: room again, and the server's
+ * "sent" callback, which is what moves a long answer on. */
+static void ack_all(void) {
+  const size_t n = unacked;
+  unacked = 0;
+  pcb.snd_buf = SEND_BUFFER;
+  if (pcb.callback_arg != NULL) (void)srv_sent_cb(pcb.callback_arg, &pcb, (u16_t)n);
+}
+
+/* --- A client -------------------------------------------------------------- */
+
+static void connect_(void) {
+  memset(&pcb, 0, sizeof(pcb));
+  pcb.snd_buf = SEND_BUFFER;
+  sentLen = 0;
+  sent[0] = '\0';
+  unacked = 0;
+  closed = false;
+  if (srv_accept_cb(NULL, &pcb, ERR_OK) != ERR_OK) {
+    fprintf(stderr, "the server did not accept the connection\n");
+    exit(2);
+  }
+}
+
+/* Bytes arriving on the connection, as one segment. */
+static void arrive(const void *data, size_t size) {
+  struct pbuf seg;
+  memset(&seg, 0, sizeof(seg));
+  seg.payload = (void *)data;
+  seg.len = (u16_t)size;
+  seg.tot_len = (u16_t)size;
+  seg.ref = 1;
+  if (pcb.callback_arg != NULL) (void)srv_recv_cb(pcb.callback_arg, &pcb, &seg, ERR_OK);
+}
+
+/* Until the server has closed: acknowledge, and let its main-loop work run. */
+static void finish(void) {
+  for (int turn = 0; turn < 2000 && !closed; turn++) {
+    if (unacked > 0) {
+      ack_all();
+    } else {
+      http_server_driveStreams();
+      if (pcb.callback_arg != NULL) (void)srv_poll_cb(pcb.callback_arg, &pcb);
+    }
+  }
+}
+
+/* One request: its head (request line and headers, without the blank line)
+ * and its body. The whole answer is left in `sent`. */
+static void request_body(const char *head, const void *body, size_t size) {
+  char text[1024];
+  const int n = snprintf(text, sizeof(text), "%s\r\n\r\n", head);
+  connect_();
+  arrive(text, (size_t)n);
+  if (size > 0 && !closed) arrive(body, size);
+  finish();
+}
+
+static void request(const char *head) { request_body(head, NULL, 0); }
+
+/* "GET /path" and the rest that every request needs. */
+static void simple(const char *method, const char *target) {
+  char head[512];
+  snprintf(head, sizeof(head), "%s %s HTTP/1.1\r\nHost: sidecart.local", method, target);
+  request(head);
+}
+
+static void with_body(const char *method, const char *target, const char *type,
+                      const void *body, size_t size) {
+  char head[512];
+  snprintf(head, sizeof(head),
+           "%s %s HTTP/1.1\r\nHost: sidecart.local\r\n%s%s%sContent-Length: %u", method,
+           target, type ? "Content-Type: " : "", type ? type : "", type ? "\r\n" : "",
+           (unsigned)size);
+  request_body(head, body, size);
+}
+
+static void json_post(const char *target, const char *json) {
+  with_body("POST", target, "application/json", json, strlen(json));
+}
+
+/* --- The answer ------------------------------------------------------------ */
+
+static int status(void) {
+  return (strncmp(sent, "HTTP/1.1 ", 9) == 0) ? atoi(sent + 9) : -1;
+}
+
+static const char *body(void) {
+  const char *p = strstr(sent, "\r\n\r\n");
+  return p ? p + 4 : "";
+}
+
+static size_t body_size(void) { return sentLen - (size_t)(body() - sent); }
+
+/* A header's value, or "" when it is not there. */
+static const char *header(const char *name) {
+  static char value[128];
+  char find[64];
+  snprintf(find, sizeof(find), "\r\n%s: ", name);
+  const char *end = strstr(sent, "\r\n\r\n");
+  const char *p = strstr(sent, find);
+  value[0] = '\0';
+  if (p != NULL && end != NULL && p < end) {
+    p += strlen(find);
+    size_t n = strcspn(p, "\r");
+    if (n >= sizeof(value)) n = sizeof(value) - 1;
+    memcpy(value, p, n);
+    value[n] = '\0';
+  }
+  return value;
+}
+
+/* The body of a chunked answer, its chunks joined; whether it ended with the
+ * closing chunk is left in chunkedDone. */
+static bool chunkedDone;
+static const char *chunked_body(void) {
+  static char joined[70000];
+  size_t out = 0;
+  const char *p = body();
+  chunkedDone = false;
+  for (;;) {
+    char *end;
+    const unsigned long n = strtoul(p, &end, 16);
+    if (end == p || strncmp(end, "\r\n", 2) != 0) break;
+    if (n == 0) {
+      chunkedDone = true;
+      break;
+    }
+    p = end + 2;
+    if (out + n >= sizeof(joined)) break;
+    memcpy(joined + out, p, n);
+    out += n;
+    p += n + 2;
+  }
+  joined[out] = '\0';
+  return joined;
+}
+
+static bool has(const char *text, const char *part) { return strstr(text, part) != NULL; }
+
+/* The error an endpoint answers: "404 not_found". */
+static const char *error(void) {
+  static char text[80];
+  char code[48] = "";
+  const char *p = strstr(body(), "\"code\":\"");
+  if (p != NULL) {
+    p += 8;
+    size_t n = strcspn(p, "\"");
+    if (n >= sizeof(code)) n = sizeof(code) - 1;
+    memcpy(code, p, n);
+    code[n] = '\0';
+  }
+  snprintf(text, sizeof(text), "%d %s", status(), code);
+  return text;
+}
+
+static const char *card_text(const char *sdPath) {
+  static char text[64];
+  FIL f;
+  UINT n = 0;
+  if (f_open(&f, sdPath, FA_READ) == FR_OK) {
+    f_read(&f, text, sizeof(text) - 1, &n);
+    f_close(&f);
+  }
+  text[n] = '\0';
+  return text;
+}
+
+static bool on_card(const char *sdPath) { return f_stat(sdPath, NULL) == FR_OK; }
+
+/* No connection is left held, and nothing on the card left open. */
+static int connections(void) {
+  int used = 0;
+  for (int i = 0; i < HTTP_SERVER_MAX_CONNECTIONS; i++) used += g_conns[i].state != HC_FREE;
+  return used;
+}
+
+/* --- The endpoints --------------------------------------------------------- */
+
+/* Before a card is mounted: everything that needs it says so, the same way,
+ * and asks to be tried again; the rest answers. */
+static void test_no_card(void) {
+  static const char *const needCard[][2] = {
+      {"GET", "/api/v1/gemdrive/volume"},
+      {"GET", "/api/v1/gemdrive/files?path=/"},
+      {"GET", "/api/v1/gemdrive/files/HELLO.TXT"},
+      {"HEAD", "/api/v1/gemdrive/files/HELLO.TXT"},
+      {"DELETE", "/api/v1/gemdrive/files/HELLO.TXT"},
+      {"POST", "/api/v1/gemdrive/folders/MADE"},
+      {"DELETE", "/api/v1/gemdrive/folders/SUB"},
+      {"POST", "/api/v1/runner/run"},
+      {"POST", "/api/v1/runner/load"},
+  };
+  for (size_t i = 0; i < sizeof(needCard) / sizeof(needCard[0]); i++) {
+    simple(needCard[i][0], needCard[i][1]);
+    CHECK_INT(status(), 503);
+    CHECK_STR(header("Retry-After"), "1");
+    if (strcmp(needCard[i][0], "HEAD") != 0) CHECK_STR(error(), "503 no_sd_card");
+  }
+  /* An upload is refused before its body is taken, and nothing is written. */
+  with_body("PUT", "/api/v1/gemdrive/files/NOCARD.TXT", NULL, "x", 1);
+  CHECK_STR(error(), "503 no_sd_card");
+  json_post("/api/v1/gemdrive/files/HELLO.TXT/rename", "{\"to\":\"/X.TXT\"}");
+  CHECK_STR(error(), "503 no_sd_card");
+  CHECK(!on_card("/devops/NOCARD.TXT"));
+  CHECK(on_card("/devops/HELLO.TXT"));
+
+  simple("GET", "/api/v1/ping");
+  CHECK_INT(status(), 200);
+  simple("GET", "/api/v1/system/health");
+  CHECK_INT(status(), 200);
+  simple("GET", "/api/v1/rom4");
+  CHECK_INT(status(), 200);
+  CHECK_INT(connections(), 0);
+}
+
+static void test_basics(void) {
+  simple("GET", "/api/v1/ping");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"ok\":true"));
+  CHECK(has(body(), "\"version\":"));
+  CHECK_STR(header("Content-Type"), "application/json");
+  CHECK_STR(header("Connection"), "close");
+  CHECK_INT(atoi(header("Content-Length")), body_size());
+  const int length = atoi(header("Content-Length"));
+
+  /* HEAD: the same headers, and no body. */
+  simple("HEAD", "/api/v1/ping");
+  CHECK_INT(status(), 200);
+  CHECK_INT(atoi(header("Content-Length")), length);
+  CHECK_INT(body_size(), 0);
+
+  simple("GET", "/api/v1/nothing");
+  CHECK_STR(error(), "404 not_found");
+  simple("GET", "/");
+  CHECK_STR(error(), "404 not_found");
+  /* A method the route does not take: 405, and which it does. */
+  simple("DELETE", "/api/v1/ping");
+  CHECK_STR(error(), "405 method_not_allowed");
+  CHECK_STR(header("Allow"), "GET, HEAD");
+  simple("POST", "/api/v1/gemdrive/files/HELLO.TXT");
+  CHECK_INT(status(), 405);
+  CHECK_STR(header("Allow"), "GET, HEAD, DELETE");
+  simple("GET", "/api/v1/gemdrive/folders/SUB");
+  CHECK_INT(status(), 405);
+  CHECK_STR(header("Allow"), "POST, DELETE");
+
+  request("GET /api/v1/ping HTTP/1.0\r\nHost: x");
+  CHECK_STR(error(), "400 bad_request");
+  request("GET /api/v1/ping");
+  CHECK_STR(error(), "400 bad_request");
+  request("BREW /api/v1/ping HTTP/1.1\r\nHost: x");
+  CHECK(status() == 405 || status() == 400);
+
+  /* A path or a query longer than the server keeps: refused, not cut. */
+  char longTarget[400] = "/api/v1/gemdrive/files/";
+  memset(longTarget + strlen(longTarget), 'A', 200);
+  simple("GET", longTarget);
+  CHECK_STR(error(), "414 uri_too_long");
+  snprintf(longTarget, sizeof(longTarget), "/api/v1/gemdrive/files?path=");
+  memset(longTarget + strlen(longTarget), 'A', 200);
+  simple("GET", longTarget);
+  CHECK_STR(error(), "414 uri_too_long");
+  CHECK_INT(connections(), 0);
+}
+
+static void test_listing(void) {
+  simple("GET", "/api/v1/gemdrive/files?path=/");
+  CHECK_INT(status(), 200);
+  CHECK_STR(header("Transfer-Encoding"), "chunked");
+  const char *list = chunked_body();
+  CHECK(chunkedDone);
+  CHECK(has(list, "\"ok\":true"));
+  CHECK(has(list, "\"name\":\"HELLO.TXT\""));
+  CHECK(has(list, "\"size\":5"));
+  CHECK(has(list, "\"name\":\"SUB\""));
+  CHECK(has(list, "\"is_dir\":true"));
+  CHECK(has(list, "\"truncated\":false"));
+  /* The root, said three ways. */
+  simple("GET", "/api/v1/gemdrive/files");
+  CHECK(has(chunked_body(), "\"name\":\"HELLO.TXT\""));
+  simple("GET", "/api/v1/gemdrive/files?path=");
+  CHECK(has(chunked_body(), "\"name\":\"HELLO.TXT\""));
+  simple("GET", "/api/v1/gemdrive/files?path=/sub/");
+  CHECK_INT(status(), 200);
+  CHECK(has(chunked_body(), "\"name\":\"INSIDE.TXT\""));
+
+  /* A folder with more entries than one send buffer holds arrives whole. */
+  simple("GET", "/api/v1/gemdrive/files?path=/MANY");
+  CHECK_INT(status(), 200);
+  list = chunked_body();
+  CHECK(chunkedDone);
+  CHECK(has(list, "\"name\":\"F000.TXT\""));
+  CHECK(has(list, "\"name\":\"F119.TXT\""));
+  CHECK(strlen(list) > SEND_BUFFER * 2);
+
+  /* HEAD of a listing: headers, no chunks. */
+  simple("HEAD", "/api/v1/gemdrive/files?path=/");
+  CHECK_INT(status(), 200);
+  CHECK_INT(body_size(), 0);
+
+  simple("GET", "/api/v1/gemdrive/files?path=/NOPE");
+  CHECK_STR(error(), "404 not_found");
+  simple("GET", "/api/v1/gemdrive/files?path=/HELLO.TXT");
+  CHECK_STR(error(), "422 is_file");
+  simple("GET", "/api/v1/gemdrive/files?path=/SUB/../..");
+  CHECK_STR(error(), "400 bad_path");
+  simple("GET", "/api/v1/gemdrive/files?path=%2E%2E");
+  CHECK_STR(error(), "400 bad_path");
+  simple("GET", "/api/v1/gemdrive/files?path=%zz");
+  CHECK_INT(status(), 400);
+  CHECK_INT(connections(), 0);
+}
+
+static void test_download(void) {
+  simple("GET", "/api/v1/gemdrive/files/HELLO.TXT");
+  CHECK_INT(status(), 200);
+  CHECK_STR(header("Content-Type"), "application/octet-stream");
+  CHECK_STR(header("Content-Length"), "5");
+  CHECK_STR(header("Accept-Ranges"), "bytes");
+  CHECK_STR(body(), "hello");
+  simple("GET", "/api/v1/gemdrive/files/sub/inside.txt"); /* any case */
+  CHECK_STR(body(), "inside");
+
+  simple("HEAD", "/api/v1/gemdrive/files/HELLO.TXT");
+  CHECK_INT(status(), 200);
+  CHECK_STR(header("Content-Length"), "5");
+  CHECK_INT(body_size(), 0);
+
+  /* Larger than the send buffer: every byte, in order. */
+  simple("GET", "/api/v1/gemdrive/files/DATA.BIN");
+  CHECK_INT(status(), 200);
+  CHECK_INT(body_size(), 20001);
+  bool same = true;
+  for (size_t i = 0; i < 20001 && same; i++) same = (uint8_t)body()[i] == (uint8_t)(i % 251);
+  CHECK(same);
+
+  /* Ranges: N-M, N- and the last N. */
+  request("GET /api/v1/gemdrive/files/HELLO.TXT HTTP/1.1\r\nHost: x\r\nRange: bytes=1-3");
+  CHECK_INT(status(), 206);
+  CHECK_STR(header("Content-Range"), "bytes 1-3/5");
+  CHECK_STR(body(), "ell");
+  request("GET /api/v1/gemdrive/files/HELLO.TXT HTTP/1.1\r\nHost: x\r\nRange: bytes=3-");
+  CHECK_INT(status(), 206);
+  CHECK_STR(body(), "lo");
+  request("GET /api/v1/gemdrive/files/HELLO.TXT HTTP/1.1\r\nHost: x\r\nRange: bytes=-2");
+  CHECK_INT(status(), 206);
+  CHECK_STR(body(), "lo");
+  request("GET /api/v1/gemdrive/files/HELLO.TXT HTTP/1.1\r\nHost: x\r\nRange: bytes=9-");
+  CHECK_STR(error(), "416 range_invalid");
+  CHECK_STR(header("Content-Range"), "bytes */5");
+  request("GET /api/v1/gemdrive/files/HELLO.TXT HTTP/1.1\r\nHost: x\r\nRange: bytes=0-1,3-4");
+  CHECK_INT(status(), 416);
+
+  simple("GET", "/api/v1/gemdrive/files/NOPE.TXT");
+  CHECK_STR(error(), "404 not_found");
+  simple("GET", "/api/v1/gemdrive/files/SUB");
+  CHECK_STR(error(), "404 is_directory");
+  simple("GET", "/api/v1/gemdrive/files/SUB/../HELLO.TXT");
+  CHECK_STR(error(), "400 bad_path");
+  simple("GET", "/api/v1/gemdrive/files/..%2FHELLO.TXT");
+  CHECK_INT(status(), 400);
+  CHECK_INT(connections(), 0);
+}
+
+static void test_upload(void) {
+  with_body("PUT", "/api/v1/gemdrive/files/NEW.TXT", NULL, "fresh", 5);
+  CHECK_INT(status(), 201);
+  CHECK_STR(header("Location"), "/api/v1/gemdrive/files/NEW.TXT");
+  CHECK(has(body(), "\"path\":\"/NEW.TXT\""));
+  CHECK(has(body(), "\"size\":5"));
+  CHECK_STR(card_text("/devops/NEW.TXT"), "fresh");
+
+  /* There already: refused unless asked to overwrite, and left as it was. */
+  with_body("PUT", "/api/v1/gemdrive/files/NEW.TXT", NULL, "other", 5);
+  CHECK_STR(error(), "409 conflict");
+  CHECK_STR(card_text("/devops/NEW.TXT"), "fresh");
+  with_body("PUT", "/api/v1/gemdrive/files/NEW.TXT?overwrite=0", NULL, "other", 5);
+  CHECK_STR(error(), "409 conflict");
+  with_body("PUT", "/api/v1/gemdrive/files/NEW.TXT?overwrite=1", NULL, "second!", 7);
+  CHECK_INT(status(), 200);
+  CHECK_STR(card_text("/devops/NEW.TXT"), "second!");
+  CHECK(!on_card("/devops/UPLOAD~0.TMP"));
+  with_body("PUT", "/api/v1/gemdrive/files/NEW.TXT?overwrite=2", NULL, "x", 1);
+  CHECK_STR(error(), "400 bad_query");
+
+  /* An empty file is a file. */
+  with_body("PUT", "/api/v1/gemdrive/files/EMPTY.TXT", NULL, "", 0);
+  CHECK_INT(status(), 201);
+  CHECK(on_card("/devops/EMPTY.TXT"));
+  CHECK_STR(card_text("/devops/EMPTY.TXT"), "");
+
+  /* A body that arrives in pieces. */
+  connect_();
+  static const char head[] =
+      "PUT /api/v1/gemdrive/files/PIECES.TXT HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n";
+  arrive(head, sizeof(head) - 1);
+  arrive("hello", 5);
+  CHECK(!closed);
+  arrive(" world", 6);
+  finish();
+  CHECK_INT(status(), 201);
+  CHECK_STR(card_text("/devops/PIECES.TXT"), "hello world");
+
+  /* A client that goes away half way leaves no file. */
+  connect_();
+  static const char cutHead[] =
+      "PUT /api/v1/gemdrive/files/CUT.TXT HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n";
+  arrive(cutHead, sizeof(cutHead) - 1);
+  arrive("hello", 5);
+  (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK); /* the connection closed */
+  CHECK(!on_card("/devops/CUT.TXT"));
+  CHECK_INT(connections(), 0);
+
+  request("PUT /api/v1/gemdrive/files/NOLEN.TXT HTTP/1.1\r\nHost: x");
+  CHECK_STR(error(), "411 length_required");
+  request("PUT /api/v1/gemdrive/files/HUGE.TXT HTTP/1.1\r\nHost: x\r\nContent-Length: 4194305");
+  CHECK_STR(error(), "413 payload_too_large");
+  with_body("PUT", "/api/v1/gemdrive/files/NOPE/A.TXT", NULL, "x", 1);
+  CHECK_STR(error(), "404 not_found");
+  with_body("PUT", "/api/v1/gemdrive/files/SUB", NULL, "x", 1);
+  CHECK_STR(error(), "409 is_directory");
+  with_body("PUT", "/api/v1/gemdrive/files/NINECHARS.TXT", NULL, "x", 1);
+  CHECK_STR(error(), "400 name_too_long");
+  with_body("PUT", "/api/v1/gemdrive/files/A*B.TXT", NULL, "x", 1);
+  CHECK_STR(error(), "400 bad_path");
+  CHECK(!on_card("/devops/NINECHAR.TXT"));
+  CHECK_INT(connections(), 0);
+}
+
+static void test_delete_rename(void) {
+  json_post("/api/v1/gemdrive/files/NEW.TXT/rename", "{\"to\":\"/SUB/MOVED.TXT\"}");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"from\":\"/NEW.TXT\""));
+  CHECK(has(body(), "\"to\":\"/SUB/MOVED.TXT\""));
+  CHECK(on_card("/devops/SUB/MOVED.TXT"));
+  CHECK(!on_card("/devops/NEW.TXT"));
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":\"/SUB/MOVED.TXT\"}");
+  CHECK_INT(status(), 200); /* to itself: nothing to do */
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":\"/HELLO.TXT\"}");
+  CHECK_STR(error(), "409 conflict");
+  json_post("/api/v1/gemdrive/files/NOPE.TXT/rename", "{\"to\":\"/X.TXT\"}");
+  CHECK_STR(error(), "404 not_found");
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":\"/NOPE/X.TXT\"}");
+  CHECK_STR(error(), "404 not_found");
+  json_post("/api/v1/gemdrive/files/SUB/rename", "{\"to\":\"/SUB2\"}");
+  CHECK_STR(error(), "404 is_directory");
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":\"/../X.TXT\"}");
+  CHECK_STR(error(), "400 bad_path");
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":\"/TOOLONGNAME.TXT\"}");
+  CHECK_STR(error(), "400 name_too_long");
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\":5}");
+  CHECK_INT(status(), 422);
+  json_post("/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "{\"to\"");
+  CHECK_STR(error(), "422 bad_json");
+  with_body("POST", "/api/v1/gemdrive/files/SUB/MOVED.TXT/rename", "text/plain",
+            "{\"to\":\"/X.TXT\"}", 15);
+  CHECK_STR(error(), "415 unsupported_media");
+  CHECK(on_card("/devops/SUB/MOVED.TXT"));
+
+  simple("DELETE", "/api/v1/gemdrive/files/SUB/MOVED.TXT");
+  CHECK_INT(status(), 204);
+  CHECK_INT(body_size(), 0);
+  CHECK(!on_card("/devops/SUB/MOVED.TXT"));
+  simple("DELETE", "/api/v1/gemdrive/files/SUB/MOVED.TXT");
+  CHECK_STR(error(), "404 not_found");
+  simple("DELETE", "/api/v1/gemdrive/files/SUB");
+  CHECK_STR(error(), "404 is_directory");
+  CHECK(on_card("/devops/SUB"));
+  CHECK_INT(connections(), 0);
+}
+
+static void test_folders(void) {
+  simple("POST", "/api/v1/gemdrive/folders/MADE");
+  CHECK_INT(status(), 201);
+  CHECK_STR(header("Location"), "/api/v1/gemdrive/folders/MADE");
+  CHECK(has(body(), "\"path\":\"/MADE\""));
+  CHECK(on_card("/devops/MADE"));
+  simple("POST", "/api/v1/gemdrive/folders/MADE");
+  CHECK_STR(error(), "409 conflict");
+  simple("POST", "/api/v1/gemdrive/folders/NOPE/DEEP");
+  CHECK_STR(error(), "404 not_found");
+  simple("POST", "/api/v1/gemdrive/folders/NINECHARS");
+  CHECK_STR(error(), "400 name_too_long");
+
+  with_body("PUT", "/api/v1/gemdrive/files/MADE/IN.TXT", NULL, "x", 1);
+  CHECK_INT(status(), 201);
+  /* Not while there is something in it; and a file is not a folder. */
+  simple("DELETE", "/api/v1/gemdrive/folders/MADE");
+  CHECK_STR(error(), "409 conflict");
+  simple("DELETE", "/api/v1/gemdrive/folders/MADE/IN.TXT");
+  CHECK_STR(error(), "404 is_file");
+  CHECK(on_card("/devops/MADE/IN.TXT"));
+
+  json_post("/api/v1/gemdrive/folders/MADE/rename", "{\"to\":\"/MADE/INSIDE\"}");
+  CHECK_STR(error(), "422 unprocessable"); /* into itself */
+  json_post("/api/v1/gemdrive/folders/MADE/rename", "{\"to\":\"/SUB\"}");
+  CHECK_STR(error(), "409 conflict");
+  json_post("/api/v1/gemdrive/folders/MADE/rename", "{\"to\":\"/RENAMED\"}");
+  CHECK_INT(status(), 200);
+  CHECK(on_card("/devops/RENAMED/IN.TXT"));
+
+  simple("DELETE", "/api/v1/gemdrive/files/RENAMED/IN.TXT");
+  CHECK_INT(status(), 204);
+  simple("DELETE", "/api/v1/gemdrive/folders/RENAMED");
+  CHECK_INT(status(), 204);
+  CHECK(!on_card("/devops/RENAMED"));
+  simple("DELETE", "/api/v1/gemdrive/folders/RENAMED");
+  CHECK_STR(error(), "404 not_found");
+  CHECK_INT(connections(), 0);
+}
+
+static void test_rom4(void) {
+  simple("GET", "/api/v1/rom4");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"size\":1024"));
+  CHECK(has(body(), "\"address\":"));
+
+  with_body("PUT", "/api/v1/rom4?offset=0x18", NULL, "ROM4 OK!", 8);
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"writes\":1"));
+  simple("GET", "/api/v1/rom4/data");
+  CHECK_INT(status(), 200);
+  CHECK_STR(header("Content-Length"), "1024");
+  CHECK_INT(body_size(), 1024);
+  CHECK(memcmp(body() + 0x18, "ROM4 OK!", 8) == 0);
+  /* Decimal too, and the last byte of the area. */
+  with_body("PUT", "/api/v1/rom4?offset=1023", NULL, "Z", 1);
+  CHECK_INT(status(), 200);
+  simple("GET", "/api/v1/rom4/data");
+  CHECK_INT(body()[1023], 'Z');
+
+  /* Several ranges in one body: 4 bytes at $100, then the word at 0. */
+  static const uint8_t frames[] = {0x01, 0x00, 0x00, 0x04, 0xDE, 0xAD, 0xBE,
+                                   0xEF, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01};
+  with_body("PUT", "/api/v1/rom4", NULL, frames, sizeof(frames));
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"writes\":2"));
+  simple("GET", "/api/v1/rom4/data");
+  CHECK(memcmp(body() + 0x100, "\xDE\xAD\xBE\xEF", 4) == 0);
+  CHECK(memcmp(body(), "\x00\x01", 2) == 0);
+
+  /* Past the end, or a frame cut short: nothing is written. */
+  with_body("PUT", "/api/v1/rom4?offset=1020", NULL, "12345", 5);
+  CHECK_STR(error(), "400 out_of_range");
+  static const uint8_t cut[] = {0x01, 0x00, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44,
+                                0x02, 0x00, 0x00, 0x08, 0x55};
+  with_body("PUT", "/api/v1/rom4", NULL, cut, sizeof(cut));
+  CHECK_STR(error(), "400 bad_request");
+  simple("GET", "/api/v1/rom4/data");
+  CHECK(memcmp(body() + 0x100, "\xDE\xAD\xBE\xEF", 4) == 0);
+  CHECK_INT(body()[1020], 0);
+  /* An offset that cannot be read is an error, not "several ranges": the
+   * body would have been taken for frames and written somewhere. */
+  with_body("PUT", "/api/v1/rom4?offset", NULL, "\x00\x00\x00\x01X", 5);
+  CHECK_STR(error(), "400 bad_request");
+  with_body("PUT", "/api/v1/rom4?offset=", NULL, "\x00\x00\x00\x01X", 5);
+  CHECK_STR(error(), "400 bad_request");
+  with_body("PUT", "/api/v1/rom4?offset=%zz", NULL, "\x00\x00\x00\x01X", 5);
+  CHECK_STR(error(), "400 bad_request");
+  with_body("PUT", "/api/v1/rom4?offset=12x", NULL, "X", 1);
+  CHECK_STR(error(), "400 bad_request");
+  simple("GET", "/api/v1/rom4/data");
+  CHECK(memcmp(body(), "\x00\x01", 2) == 0);
+
+  request("PUT /api/v1/rom4?offset=0 HTTP/1.1\r\nHost: x");
+  CHECK_STR(error(), "411 length_required");
+  request("PUT /api/v1/rom4?offset=0 HTTP/1.1\r\nHost: x\r\nContent-Length: 1025");
+  CHECK_STR(error(), "413 payload_too_large");
+  simple("DELETE", "/api/v1/rom4");
+  CHECK_INT(status(), 405);
+  CHECK_INT(connections(), 0);
+}
+
+static void test_status_pages(void) {
+  simple("GET", "/api/v1/system/health");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"ok\":true"));
+  CHECK(has(body(), "\"build\":"));
+  CHECK(has(body(), "\"uptime_s\":"));
+  CHECK_INT(atoi(header("Content-Length")), body_size());
+  simple("GET", "/api/v1/gemdrive/volume");
+  CHECK_INT(status(), 200);
+  simple("GET", "/api/v1/debug");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"ring_capacity\":8192"));
+  simple("GET", "/api/v1/runner");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"active\":false"));
+
+  /* With no Runner started, its commands say so. */
+  static const char *const verbs[] = {"run", "load", "exec", "unload", "cd", "res"};
+  for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+    char target[64];
+    snprintf(target, sizeof(target), "/api/v1/runner/%s", verbs[i]);
+    json_post(target, "{\"path\":\"/HELLO.TXT\",\"rez\":\"low\"}");
+    CHECK_STR(error(), "409 runner_inactive");
+    simple("GET", target);
+    CHECK_INT(status(), 405);
+    CHECK_STR(header("Allow"), "POST");
+  }
+  simple("GET", "/api/v1/runner/meminfo");
+  CHECK_STR(error(), "409 runner_inactive");
+  CHECK_INT(connections(), 0);
+}
+
+/* A turn of the main loop some time later, with the client keeping up. */
+static void stream_turn(void) {
+  sleep_ms(60);
+  http_server_driveStreams();
+  if (unacked > 0) ack_all();
+}
+
+static void test_debug_stream(void) {
+  for (const char *p = "before"; *p; p++) debugcap_emit((uint8_t)*p);
+  connect_();
+  static const char head[] = "GET /api/v1/debug/log HTTP/1.1\r\nHost: x\r\n\r\n";
+  arrive(head, sizeof(head) - 1);
+  CHECK_INT(status(), 200);
+  CHECK_STR(header("Transfer-Encoding"), "chunked");
+  CHECK_STR(header("Content-Type"), "application/octet-stream");
+  CHECK(!closed);
+  /* A client that vanishes without closing is found by TCP keepalive. */
+  CHECK(ip_get_option(&pcb, SOF_KEEPALIVE));
+  CHECK_INT(pcb.keep_idle, 30000);
+  CHECK_INT(pcb.keep_intvl, 5000);
+  CHECK_INT(pcb.keep_cnt, 4);
+
+  /* Only what is sent from now on, as it comes. */
+  stream_turn();
+  CHECK_STR(chunked_body(), "");
+  for (const char *p = "hello"; *p; p++) debugcap_emit((uint8_t)*p);
+  stream_turn();
+  CHECK_STR(chunked_body(), "hello");
+
+  /* More than the connection can take at once, and a client that is slow to
+   * acknowledge: it waits in the ring and arrives whole and in order. */
+  for (int i = 0; i < 5000; i++) debugcap_emit((uint8_t)('a' + i % 26));
+  sleep_ms(60);
+  http_server_driveStreams();
+  sleep_ms(60);
+  http_server_driveStreams(); /* no room: nothing more is taken from the ring */
+  CHECK(strlen(chunked_body()) < 5 + 5000);
+  for (int i = 0; i < 20; i++) stream_turn();
+  const char *all = chunked_body();
+  CHECK_INT(strlen(all), 5 + 5000);
+  bool inOrder = true;
+  for (int i = 0; i < 5000 && inOrder; i++) inOrder = all[5 + i] == (char)('a' + i % 26);
+  CHECK(inOrder);
+  CHECK(!chunkedDone);
+
+  /* It has no idle limit: quiet for longer than any other connection may be,
+   * it is still there. */
+  sleep_ms(HTTP_IDLE_TIMEOUT_MS + 5000);
+  (void)srv_poll_cb(pcb.callback_arg, &pcb);
+  CHECK(!closed);
+  CHECK_INT(connections(), 1);
+  /* The client closes. */
+  (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK);
+  CHECK_INT(connections(), 0);
+
+  /* HEAD: the headers, and no stream. */
+  simple("HEAD", "/api/v1/debug/log");
+  CHECK_INT(status(), 200);
+  CHECK_INT(body_size(), 0);
+  CHECK(closed);
+
+  /* Any other connection that goes quiet is closed after the idle limit. */
+  connect_();
+  arrive("GET /api/v1/ping HTT", 20); /* half a request */
+  CHECK_INT(connections(), 1);
+  sleep_ms(HTTP_IDLE_TIMEOUT_MS - 1000);
+  (void)srv_poll_cb(pcb.callback_arg, &pcb);
+  CHECK_INT(connections(), 1);
+  sleep_ms(2000);
+  (void)srv_poll_cb(pcb.callback_arg, &pcb);
+  CHECK_INT(connections(), 0);
+}
+
+int main(int argc, char **argv) {
+  unit_power_on(argc, argv);
+  unit_card_dir("devops");
+  unit_card_dir("devops/SUB");
+  unit_card_dir("devops/MANY");
+  unit_card_file("devops/HELLO.TXT", "hello", 5);
+  unit_card_file("devops/SUB/INSIDE.TXT", "inside", 6);
+  static uint8_t data[20001];
+  for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i % 251);
+  unit_card_file("devops/DATA.BIN", data, sizeof(data));
+  for (int i = 0; i < 120; i++) {
+    char name[40];
+    snprintf(name, sizeof(name), "devops/MANY/F%03d.TXT", i);
+    unit_card_file(name, "x", 1);
+  }
+  static FATFS fs;
+  CHECK_INT(f_mount(&fs, "", 1), FR_OK);
+
+  test_no_card();
+  CHECK_INT(sdcard_initFilesystem(&fs, "/devops"), SDCARD_INIT_OK); /* a card goes in */
+  test_basics();
+  test_listing();
+  test_download();
+  test_upload();
+  test_delete_rename();
+  test_folders();
+  test_rom4();
+  test_status_pages();
+  test_debug_stream();
+  return UNIT_RESULT();
+}
