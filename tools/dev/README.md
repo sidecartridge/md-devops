@@ -68,6 +68,7 @@ python3 tools/dev/swd.py verify tools/dev/builds/debug/rp.elf    # flash identic
 python3 tools/dev/swd.py build-id                                # which build is on the RP?
 python3 tools/dev/swd.py read 0x2003e0c0 8000 fb.bin             # dump memory
 python3 tools/dev/swd.py program tools/dev/builds/debug/rp.elf   # flash through the probe
+python3 tools/dev/swd.py reset                                   # restart the RP from its flash
 python3 tools/dev/swd.py screen menu.png                         # the setup menu as the ST shows it
 python3 tools/dev/swd.py shared                                  # sentinel, token, shared variables
 python3 tools/dev/swd.py resume                                  # release cores a debugger left halted
@@ -177,6 +178,25 @@ and a step not run is never a pass. The Runner must be started first (`[U]`, or 
 GEMDRIVE Runner once `DEVOPS.ACC` has reported in). The same checks run against an EmuMD session
 kept up with `emu_check.py --keep`, which serves the same API. Like `smoke.py`, it is this app's
 own, not one of the portable tools. The running and judging is in `st_programs.py`.
+
+## The gate on one machine: `device_gate.py`
+
+```bash
+tools/dev/device_gate.py --host 192.168.1.66            # [U] and [G], the full set
+tools/dev/device_gate.py --host 192.168.1.66 --flash    # flash the debug build first
+tools/dev/device_gate.py --modes g --quick              # [G] only, one round, no IOSTRESS
+```
+
+The release gate's device checks for the machine the cartridge is in, in one command. For each
+mode it brings the device to the setup menu (restarting the RP over the probe when a mode is
+running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, LOADTEST,
+HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
+`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), then reset-then-run. The only
+thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
+key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
+probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
+check's report. Needs a `debug` build (the probe's key and countdown commands use its mailbox)
+and the test programs built. This app's own, like `device_check.py`.
 
 ## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
 
