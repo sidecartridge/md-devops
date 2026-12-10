@@ -933,9 +933,12 @@ Same shell-quoting rule as `adv jump`.
 
 ### GEMDRIVE Runner — Runner commands from the GEM desktop
 
+Contributed by Neil Rackett ([@neilrackett](https://github.com/neilrackett), #20).
+
 > Tested on a Mega STE with TOS 2.06, with and without an ACSI2STM
-> hard disk, and in Hatari with EmuTOS. Other machines and TOS
-> versions have not been tried.
+> hard disk, and with TOS 1.62 (where it reports itself as an STE);
+> on a Mega ST with TOS 1.04 and 2.06; and in Hatari with TOS 1.00
+> to 2.06 and EmuTOS.
 
 `[U]` runs the Runner from the cartridge's boot hook, before the
 AUTO folder, the desk accessories and GEM have loaded, so a program
@@ -1197,6 +1200,8 @@ Full endpoint reference + multi-consumer model is in
 
 ## rom4 area
 
+Contributed by Neil Rackett ([@neilrackett](https://github.com/neilrackett), #20).
+
 The other direction from debug traces: 1 KB of the cartridge
 window (`$FA8B00`–`$FA8EFF`) that the workstation writes and any
 program on the ST reads, whatever mode the firmware is in. DevOps
@@ -1331,6 +1336,38 @@ microSD card. GEMDRIVE, the Runner, the setup menu and the HTTP API
 STE: `tools/dev/emu_check.py` boots all three and checks them.
 Timing, USB and the radio still need the device. See
 [`emu/README.md`](emu/README.md) for the set-up.
+
+## Credits
+
+DevOps is written by Diego Parrilla ([SidecarTridge](https://sidecartridge.com)), with:
+
+- **Neil Rackett** ([@neilrackett](https://github.com/neilrackett)): the GEMDRIVE
+  Runner and its desk accessory `DEVOPS.ACC`, the rom4 area, the boot countdown
+  that remembers your choice, SELECT at power-on to the Booster, the Mega STE's
+  cache handling, the AUTO folder from GEMDRIVE, `QUESTION.TOS` and `ROM4CHK.TOS`,
+  and many GEMDRIVE fixes (v1.2.0, #20). He also wrote
+  [EmuMD](https://github.com/neilrackett/emumd) and its
+  [Hatari fork](https://github.com/neilrackett/hatari), on which DevOps's
+  emulator checks and unit tests run.
+- **theimann** ([@theimann](https://github.com/theimann)): found and diagnosed
+  GEMDRIVE's `Fseek` (#19), odd-sized read (#21) and long read (#22) bugs.
+- **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed them on an STE
+  with TOS 1.62.
+
+DevOps is built on:
+
+- the [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) and
+  [pico-extras](https://github.com/raspberrypi/pico-extras), with lwIP and the
+  CYW43 driver they bring;
+- Carl Kugler's [no-OS-FatFS-SD-SDIO-SPI-RPi-Pico](https://github.com/carlk3/no-OS-FatFS-SD-SDIO-SPI-RPi-Pico),
+  with ChaN's [FatFs](http://elm-chan.org/fsw/ff/);
+- Oliver Kraus's [u8g2](https://github.com/olikraus/u8g2), for the setup screen;
+- [md-drives-emulator](https://github.com/sidecartridge/md-drives-emulator), whose
+  GEMDRIVE code DevOps shares, and its FSTESTS;
+- [Hatari](https://www.hatari-emu.org), through EmuMD, and
+  [libcmini](https://github.com/freemint/libcmini) in
+  [atarist-toolkit-docker](https://github.com/sidecartridge/atarist-toolkit-docker),
+  for the ST test programs.
 
 ## License
 
