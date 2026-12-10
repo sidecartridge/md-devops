@@ -123,6 +123,29 @@ class Gate:
         print(f"[{mode.upper()}] did not come up within 180 s")
         return False
 
+    def setup(self, mode: str) -> bool:
+        """--setup "PROG ARGS": run PROG with ARGS through the Runner once the
+        mode is up, before its checks (MSTESPD.TOS 8 makes a Mega STE run as
+        an STE does: 8 MHz, cache off). A reset undoes it, so it runs again
+        for every mode."""
+        path, _, cmdline = self.args.setup.partition(" ")
+        prog = Path(path)
+        name = f"setup: {prog.name} {cmdline}".strip()
+        ok = prog.is_file() and self.api.put_file(prog.name, prog.read_bytes()) in (200, 201)
+        detail = "uploaded" if ok else f"cannot upload {path}"
+        if ok:
+            before = self.api.get("/api/v1/runner")
+            started = time.time()
+            status, reply = self.api.json("POST", "/api/v1/runner/run",
+                                          {"path": "/" + prog.name, "cmdline": cmdline})
+            result = (st_programs.wait_program(self.api, before, started, 60) if status == 202
+                      else {"ok": False, "exit_code": None, "detail": f"run answered {status}"})
+            ok = result["ok"] and result["exit_code"] == 0
+            detail = result["detail"]
+        print(f"[{mode.upper()}] {name}: {'ok' if ok else 'FAILED'} ({detail})")
+        self.runs.append({"mode": mode, "name": name, "exit": 0 if ok else 1, "report": None})
+        return ok
+
     def check(self, mode: str, name: str, *argv: str):
         cmd = [sys.executable, str(DEV / "device_check.py"), "--host", self.args.host, *argv]
         print(f"\n--- [{mode.upper()}] {name}", flush=True)
@@ -173,6 +196,8 @@ class Gate:
             if not self.to_menu() or not self.start_mode(mode):
                 self.runs.append({"mode": mode, "name": "start", "exit": 1, "report": None})
                 continue
+            if self.args.setup and not self.setup(mode):
+                continue
             self.mode_checks(mode)
         machine = self.machine()
         gate = {"host": self.args.host, "build": health.get("build"), "started": started,
@@ -196,6 +221,9 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true",
                     help="one round of the programs, no IOSTRESS")
     ap.add_argument("--flash", action="store_true", help="flash the debug build first")
+    ap.add_argument("--setup", metavar='"PROG ARGS"',
+                    help="a program to run with its arguments once each mode is up, before "
+                    "the checks, e.g. \"target/atarist/test/mste-speed/dist/MSTESPD.TOS 8\"")
     ap.add_argument("--reset-timeout", type=float, default=600, metavar="SECONDS",
                     help="how long to wait for the ST to report in after a reset")
     args = ap.parse_args()
