@@ -15,10 +15,17 @@
  *              its far end: the program checks that it was applied
  *   big-table  a program whose fixup table is 70 KB long (more than 64 KB),
  *              its last fixup past the 64 KB mark: the program checks it
+ *   big-syms   a program with 70 KB of symbol table before its fixups
+ *   big-bss    a program with 200 KB of BSS, over memory the programs
+ *              before it left written: the program checks that the end of
+ *              its BSS is clear
  *   fix-cut    a fixup table that runs to the end of the file with no end
  *              mark is refused, not followed into what lies after it in
  *              memory. Refusing is GEMDRIVE's choice: what TOS's own loader
  *              answers has not been measured
+ *   fix-low    a first fixup so far away that it comes round to just below
+ *              the program (in its own basepage) is refused, not applied.
+ *              GEMDRIVE's choice, as fix-cut
  *   too-big    a program whose BSS does not fit in memory is refused with
  *              ENSMEM (-39), not loaded over the system
  *   no-memory  with all free memory taken, Pexec answers ENSMEM (-39)
@@ -119,48 +126,62 @@ static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
   return 1;
 }
 
-/* A program that checks its own relocation. Its text is
- *     movea.l #T,a0 / move.l (a0),d0 / sub.l #0,d0 / Pterm(d0)
- * then zeros up to offset T, where a long holds $42. Three fixups: the T in
- * the first instruction, the 0 in the third (it becomes the text base), and
- * the long at T. Relocated right, d0 is (base + $42) - base, and the program
- * ends with $42; with the fixup at T missed, it ends with something else.
- * `dense` is 0 for a table that jumps to T with "skip 254" bytes, or the
- * number of fixups, two bytes apart, laid over the zeros on the way: that
- * many bytes of table, which is how the table gets longer than 64 KB. */
-static int make_big(const char *name, long dense) {
+/* A program that checks its own relocation and its BSS. Its text is
+ *     movea.l #T,a0 / move.l (a0),d0 / sub.l #0,d0 / add.l B,d0 / Pterm(d0)
+ * then zeros up to offset T, where a long holds $42; B is the last long of
+ * its BSS. Four fixups: the T in the first instruction, the 0 in the third
+ * (it becomes the text base), the B in the fourth, and the long at T.
+ * Relocated right and with its BSS cleared, d0 is (base + $42) - base + 0,
+ * and the program ends with $42; with the fixup at T missed, or something
+ * left in its BSS, it ends with something else.
+ * `far` is T when the table jumps there with "skip 254" bytes. With `dense`
+ * fixups instead, two bytes apart over the zeros on the way, the table is
+ * that many bytes long, which is how it gets longer than 64 KB. `syms` is
+ * the size of the symbol table (bytes of $55) and `bss` of the BSS. */
+static int make_big(const char *name, long far, long dense, long syms,
+                    long bss) {
   static unsigned char blk[1000];
-  unsigned char h[28], code[22];
+  unsigned char h[28], code[28];
   long fd, i, n, t, left;
-  t = dense ? 24 + 2 * (dense - 1) + 4 : 90000L;
+  t = dense ? 30 + 2 * (dense - 1) + 4 : far;
   for (i = 0; i < 28; i++) h[i] = 0;
   be16(h, 0x601A);
   be32(h + 2, (unsigned long)t + 4);
+  be32(h + 10, (unsigned long)bss);
+  be32(h + 14, (unsigned long)syms);
   be16(code, 0x207C);
   be32(code + 2, (unsigned long)t);
   be16(code + 6, 0x2010);
   be16(code + 8, 0x90BC);
   be32(code + 10, 0);
-  be16(code + 14, 0x3F00);
-  be32(code + 16, 0x3F3C004CUL);
-  be16(code + 20, 0x4E41);
+  be16(code + 14, 0xD0B9);
+  be32(code + 16, (unsigned long)(t + bss)); /* text is t + 4 long */
+  be16(code + 20, 0x3F00);
+  be32(code + 22, 0x3F3C004CUL);
+  be16(code + 26, 0x4E41);
   fd = Fcreate(name, 0);
   if (fd < 0) return 0;
   Fwrite((short)fd, 28, h);
-  Fwrite((short)fd, 22, code);
+  Fwrite((short)fd, 28, code);
   for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 0;
-  for (left = t - 22; left > 0; left -= n) {
+  for (left = t - 28; left > 0; left -= n) {
     n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
     Fwrite((short)fd, n, blk);
   }
   be32(blk, 0x42);
   Fwrite((short)fd, 4, blk);
-  /* The table: the first fixup at 2, the next 8 further on, at 10. */
+  for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 0x55;
+  for (left = syms; left > 0; left -= n) {
+    n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
+    Fwrite((short)fd, n, blk);
+  }
+  /* The table: the first fixup at 2, then 8 further on at 10, then at 16. */
   be32(blk, 2);
   blk[4] = 8;
-  Fwrite((short)fd, 5, blk);
+  blk[5] = 6;
+  Fwrite((short)fd, 6, blk);
   if (dense) {
-    blk[0] = 14; /* from 10 to 24, the first of the dense ones */
+    blk[0] = 14; /* from 16 to 30, the first of the dense ones */
     Fwrite((short)fd, 1, blk);
     for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 2;
     for (left = dense - 1; left > 0; left -= n) {
@@ -172,12 +193,12 @@ static int make_big(const char *name, long dense) {
     Fwrite((short)fd, 2, blk);
   } else {
     for (i = 0; i < (long)sizeof(blk); i++) blk[i] = 1; /* 1: skip 254 */
-    left = (t - 10) / 254;
+    left = (t - 16) / 254;
     for (; left > 0; left -= n) {
       n = left > (long)sizeof(blk) ? (long)sizeof(blk) : left;
       Fwrite((short)fd, n, blk);
     }
-    blk[0] = (unsigned char)((t - 10) % 254);
+    blk[0] = (unsigned char)((t - 16) % 254);
     blk[1] = 0;
     Fwrite((short)fd, 2, blk);
   }
@@ -194,6 +215,8 @@ int main(void) {
   static const unsigned char fix2[6] = {0, 0, 0, 2, 0, 0};
   /* A table that never ends: the first fixup at 2, then one every 4 bytes. */
   static const unsigned char fixcut[8] = {0, 0, 0, 2, 4, 4, 4, 4};
+  /* A first fixup at -16: 16 bytes below the text, in the basepage. */
+  static const unsigned char fixlow[5] = {0xFF, 0xFF, 0xFF, 0xF0, 0};
   long freeBefore, r;
 
   out("LOADTEST: how programs are loaded\n");
@@ -207,7 +230,11 @@ int main(void) {
       !make_prg("LT4.PRG", 10, 0x00F00000UL, 0, nofix, 4, 0) ||
       !make_prg("LT5.PRG", 10, 0, 0, nofix, 4, 70000L) ||
       !make_prg("LT6.PRG", 10, 0, 0, fixcut, 8, 0) ||
-      !make_big("LT7.PRG", 0) || !make_big("LT8.PRG", 70000L)) {
+      !make_prg("LTB.PRG", 10, 0, 0, fixlow, 5, 0) ||
+      !make_big("LT7.PRG", 90000L, 0, 0, 4) ||
+      !make_big("LT8.PRG", 0, 70000L, 0, 4) ||
+      !make_big("LT9.PRG", 1000L, 0, 70000L, 4) ||
+      !make_big("LTA.PRG", 1000L, 0, 0, 200000L)) {
     out("FAIL cannot write the test programs\n");
     return 99;
   }
@@ -224,8 +251,14 @@ int main(void) {
   check("big-text", r == 0x42, "returned", r);
   r = run("LT8.PRG");
   check("big-table", r == 0x42, "returned", r);
+  r = run("LT9.PRG");
+  check("big-syms", r == 0x42, "returned", r);
+  r = run("LTA.PRG");
+  check("big-bss", r == 0x42, "returned", r);
   r = run("LT6.PRG");
   check("fix-cut", r < 0, "returned", r);
+  r = run("LTB.PRG");
+  check("fix-low", r < 0, "returned", r);
   r = run("LT4.PRG");
   check("too-big", r == -39, "returned", r);
   {
@@ -246,6 +279,9 @@ int main(void) {
   Fdelete("LT6.PRG");
   Fdelete("LT7.PRG");
   Fdelete("LT8.PRG");
+  Fdelete("LT9.PRG");
+  Fdelete("LTA.PRG");
+  Fdelete("LTB.PRG");
   out("LOADTEST: ");
   outnum(failures);
   out(" failed\n");
