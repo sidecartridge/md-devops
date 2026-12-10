@@ -213,9 +213,11 @@ def run_program(api: Api, name: str, timeout: float,
 
 
 def wait_program(api: Api, before: dict, started: float, timeout: float,
-                 abort=lambda: None, trace=lambda: "", traced_before: int = 0) -> dict:
-    """Wait for a program started with POST /api/v1/runner/run to end.
-    `before` is the Runner's status read before the run was sent."""
+                 abort=lambda: None, trace=lambda: "", traced_before: int = 0,
+                 command: str = "EXECUTE") -> dict:
+    """Wait for a program started with POST /api/v1/runner/run (command
+    "EXECUTE") or /runner/exec ("PEXEC_EXEC") to end. `before` is the
+    Runner's status read before it was sent."""
     run_started_ms = None  # last_started_at_ms of this run, once seen
     end = started + timeout
     while time.time() < end:
@@ -229,14 +231,14 @@ def wait_program(api: Api, before: dict, started: float, timeout: float,
             time.sleep(1)  # a 503 while the Runner restarts, or a dropped link
             continue
         seconds = round(time.time() - started, 1)
-        is_ours = (st.get("last_command") == "EXECUTE"
+        is_ours = (st.get("last_command") == command
                    and st.get("last_started_at_ms") != before.get("last_started_at_ms"))
         if is_ours:
             run_started_ms = st.get("last_started_at_ms")
             if not st.get("busy") and st.get("last_finished_at_ms"):
                 return {"ok": True, "exit_code": st.get("last_exit_code"), "seconds": seconds,
                         "detail": f"{st.get('last_path')} exit={st.get('last_exit_code')}"}
-        elif (run_started_ms is not None and st.get("last_command") != "EXECUTE"
+        elif (run_started_ms is not None and st.get("last_command") != command
               and (st.get("last_started_at_ms") or 0) > run_started_ms):
             # Ended, and another command has run since: its exit code is in
             # the trace, or nowhere.

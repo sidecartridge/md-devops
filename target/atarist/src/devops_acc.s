@@ -44,6 +44,7 @@ RUNNER_BASE		equ (APP_FREE_ADDR + $1800)
 RUNNER_PATH		equ (RUNNER_BASE + $000)		; NUL-terminated
 RUNNER_CMDLINE		equ (RUNNER_BASE + $080)		; TOS length-prefixed
 RUNNER_BASEPAGE		equ (RUNNER_BASE + $194)		; staged for Pexec(4) / Mfree
+BASEPAGE_P_ENV		equ $2C			; p_env: the environment's own block
 DEBUG_BASE		equ $FBFF00				; read $FBFF00 + c to emit c
 
 ; --- Constants inc/sidecart_functions.s needs (same values as runner.s) ---
@@ -309,6 +310,17 @@ do_unload:
 	bsr	debug_dec
 	trace	text_crlf
 
+	; Pexec(3) gave the program's environment a block of its own
+	; (p_env), which the caller frees: freeing the basepage alone lost
+	; it, 14 bytes and more of GEMDOS's memory on every load.
+	move.l	RUNNER_BASEPAGE, a0
+	move.l	BASEPAGE_P_ENV(a0), d0
+	beq.s	.no_env
+	move.l	d0, -(sp)
+	move.w	#Mfree, -(sp)
+	trap	#1
+	addq.l	#6, sp
+.no_env:
 	move.l	RUNNER_BASEPAGE, -(sp)
 	move.w	#Mfree, -(sp)
 	trap	#1

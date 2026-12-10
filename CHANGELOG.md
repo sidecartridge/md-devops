@@ -212,6 +212,9 @@ this one.
 
 ### The Runner
 
+- **Every `runner load` lost a little of the Atari's memory**, 14 bytes or
+  more, which `runner unload` never gave back: after many load and unload
+  cycles, programs had less memory to start in. It is all given back now.
 - **On a Mega STE with its cache on**, the Runner's commands could be
   missed, or their answers lost. The ones that reach a running program,
   such as `runner reset` and `runner adv meminfo`, are now seen within

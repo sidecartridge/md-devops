@@ -101,6 +101,7 @@ GEMDOS_Cconws			equ 9
 GEMDOS_Cconout			equ 2
 GEMDOS_Dsetdrv			equ $E
 GEMDOS_Mfree			equ $49
+BASEPAGE_P_ENV			equ $2C	; p_env: the environment's own block
 GEMDOS_Super			equ $20
 GEMDOS_Dsetpath			equ $3B
 GEMDOS_Pexec			equ $4B
@@ -662,6 +663,18 @@ runner_unload:
 	move.w	#GEMDOS_Cconws, -(sp)
 	trap	#1
 	addq.l	#6, sp
+
+	; Pexec(3) gave the program's environment a block of its own
+	; (p_env), which the caller frees: freeing the basepage alone lost
+	; it, 14 bytes and more of GEMDOS's memory on every load.
+	move.l	RUNNER_BASEPAGE, a0
+	move.l	BASEPAGE_P_ENV(a0), d0
+	beq.s	.unload_no_env
+	move.l	d0, -(sp)
+	move.w	#GEMDOS_Mfree, -(sp)
+	trap	#1
+	addq.l	#6, sp
+.unload_no_env:
 
 	; GEMDOS Mfree(basepage). Returns 0 on success, negative
 	; GEMDOS errno on failure (e.g. -40 EIMBA "improper memory
