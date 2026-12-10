@@ -55,7 +55,7 @@ step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
 if [ "$quick" -eq 0 ]; then
   # First, so the firmware the next steps build carries this cartridge.
   step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
-  for t in gemdos-io loader io-stress conterm hold-open; do
+  for t in gemdos-io gemdos-more loader io-stress conterm hold-open; do
     step "test program: $t" "target/atarist/test/$t/build.sh"
   done
 fi
