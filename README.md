@@ -35,6 +35,9 @@ HTTP-management surface stitched on top.
 - **Runner mode** — workstation triggers `Pexec` of any TOS / PRG,
   watches the exit code, can also `cd`, switch resolution, snapshot
   memory.
+- **GEMDRIVE Runner** — the same commands from the GEM desktop under
+  `[G]`, through the desk accessory `DEVOPS.ACC`, with AUTO-folder
+  drivers and GEM loaded.
 - **`Pexec` load / exec / unload split** — load once, re-exec many
   times, free explicitly. Useful for iterative debugging without
   re-reading a slow file off SD each cycle.
@@ -44,6 +47,9 @@ HTTP-management surface stitched on top.
   bombs already painted, traps disabled).
 - **Remote HTTP file management** — `curl` + `sidecart` CLI for
   ls / get / put / rm / mv / mkdir / rmdir / mvdir / volume.
+- **Which Atari, which TOS** — `sidecart machine` reports the machine,
+  its TOS version, date, country and RAM, as the ST told the cartridge at
+  boot.
 - **Fast debug traces** — single-cartridge-cycle byte emit from
   m68k (`*(volatile char *)(0xFBFF00 + c)`), captured RP-side and
   streamed to either an HTTP `tail -f` endpoint or USB CDC. No
@@ -506,6 +512,24 @@ usbcdc dropped  : 0
 ```
 
 See [`docs/api.md`](docs/api.md) for every field.
+
+## 🖥️ Which Atari: `machine`
+
+`machine` shows what the ST told the cartridge when it last booted: the
+machine (from its `_MCH` cookie), the TOS version, its date, country and
+PAL or NTSC, and the RAM.
+
+```sh
+$ python3 cli/sidecart.py machine
+machine         : st (_MCH 0x00000000)
+TOS             : 1.04 of 1989-04-06, country 3, PAL
+phystop         : 0x100000, 1024 KB in the banks
+screen          : 0x0F8000
+```
+
+After the Multi-device alone restarts (a new firmware, say), it says to
+reset the ST first. `st` covers every machine without a cookie jar,
+a Mega ST included. See [`docs/api.md`](docs/api.md) for the fields.
 
 ## 💾 GEMDRIVE commands — manage files and folders remotely
 

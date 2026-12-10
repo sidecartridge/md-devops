@@ -21,11 +21,11 @@
  *              its BSS is clear
  *   fix-cut    a fixup table that runs to the end of the file with no end
  *              mark is refused, not followed into what lies after it in
- *              memory. Refusing is GEMDRIVE's choice: what TOS's own loader
- *              answers has not been measured
+ *              memory. TOS 4.04 and EmuTOS refuse it too (EPLFMT); TOS 1.04
+ *              and 2.06 start it, and it ends with -1
  *   fix-low    a first fixup so far away that it comes round to just below
- *              the program (in its own basepage) is refused, not applied.
- *              GEMDRIVE's choice, as fix-cut
+ *              the program (in its own basepage) is refused, not applied, as
+ *              TOS 1.04, 2.06, 4.04 and EmuTOS refuse it (EPLFMT)
  *   too-big    a program whose BSS does not fit in memory is refused with
  *              ENSMEM (-39), not loaded over the system
  *   no-memory  with all free memory taken, Pexec answers ENSMEM (-39)
