@@ -1281,10 +1281,11 @@ gemdrive_trap:
 
 	; Walk the relocation table and apply fixups (standard PRG format). The
 	; table is read no further than the file was (d3), and a fixup lands
-	; inside the program's own memory (below p_hitpa, d4): a table with no
-	; end mark was followed into whatever lay after it in memory, and the
-	; longs it pointed at, anywhere, were changed. No tighter than that:
-	; where in its memory a program has its fixups is its own business.
+	; inside the program's own memory (from its text to p_hitpa, d4): a
+	; table with no end mark was followed into whatever lay after it in
+	; memory, and the longs it pointed at, anywhere, were changed. No
+	; tighter than that: where in its memory a program has its fixups is
+	; its own business.
 	lea	GEMDRIVE_EXEC_PD, a5
 	move.l	8(a5), a5			; text base
 	move.l	a5, d1
@@ -1308,6 +1309,10 @@ gemdrive_trap:
 	tst.l	d0
 	beq	.pexec_zero_bss_no_reloc
 	add.l	d0, a6
+	; The offsets after this one only add, a byte at a time; this one is a
+	; long, and a large one comes round to below the program.
+	cmp.l	d1, a6
+	bcs	.pexec_fixup_bad
 	moveq	#0, d0
 .pexec_fixup_apply:
 	cmp.l	d4, a6
