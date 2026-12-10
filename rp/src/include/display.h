@@ -78,6 +78,7 @@
   0x3                              //  Terminal. Not used from RP to Computer.
 #define DISPLAY_COMMAND_START 0x4  // Continue boot process and emulation
 #define DISPLAY_COMMAND_START_RUNNER 0x5  // Hand control to the Runner blob
+#define DISPLAY_COMMAND_START_TSR 0x6  // Install resident, let TOS boot on
 
 /**
  * @brief Sends a command to the display.
@@ -141,7 +142,7 @@ void display_drawProductInfo();
  *
  * @param memoryAddress The memory address where the mask table will be stored.
  */
-void display_generateMaskTable(uint32_t memoryAddress);
+void display_generateMaskTable(uintptr_t memoryAddress);
 
 /**
  * @brief Returns a reference to the u8g2 display structure.
@@ -170,7 +171,7 @@ void display_scrollup(uint16_t blankBytes);
  *
  * @return The display buffer memory address.
  */
-uint32_t display_getAddress();
+uintptr_t display_getAddress();
 
 /**
  * @brief Retrieves the display command address.
@@ -180,7 +181,7 @@ uint32_t display_getAddress();
  *
  * @return The display command address.
  */
-uint32_t display_getCommandAddress();
+uintptr_t display_getCommandAddress();
 
 /**
  * @brief Retrieves the high-resolution translation table address. Used to
@@ -191,6 +192,6 @@ uint32_t display_getCommandAddress();
  *
  * @return The high-resolution translation table memory address.
  */
-uint32_t display_getHighresTranstableAddress();
+uintptr_t display_getHighresTranstableAddress();
 
 #endif  // DISPLAY_H

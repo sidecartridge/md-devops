@@ -17,6 +17,7 @@
 #include "emul.h"
 #include "ff.h"
 #include "gconfig.h"
+#include "gemdrive.h"
 #include "health.h"
 #include "memfunc.h"
 #include "network.h"
@@ -27,6 +28,7 @@
 #include "lwip/tcp.h"
 #include "pico/cyw43_arch.h"
 #include "pico/time.h"
+#include "rom4.h"
 #include "runner.h"
 #include "sdcard.h"
 #include "select.h"
@@ -55,6 +57,11 @@ extern unsigned char __rom_in_ram_start__[];
 // request can enter a handler while one is in progress.
 #define HTTP_PATH_BUF_BYTES 192
 #define HTTP_QUERY_BUF_BYTES 192
+
+// JSON bodies that echo one or two normalised paths (each at most
+// HTTP_PATH_BUF_BYTES - 1 characters) plus the envelope around them.
+#define HTTP_ONE_PATH_BODY_BYTES (HTTP_PATH_BUF_BYTES + 64)
+#define HTTP_TWO_PATH_BODY_BYTES (2 * HTTP_PATH_BUF_BYTES + 64)
 
 // Listing cap. The listing streams in chunks of up to 1 KB, so the response
 // buffer only limits entries per chunk, not the listing.
@@ -87,6 +94,18 @@ extern unsigned char __rom_in_ram_start__[];
 // what "idle" was meant to mean.
 #define HTTP_POLL_INTERVAL 8
 #define HTTP_IDLE_TIMEOUT_MS 20000u
+
+// The debug stream is exempt from the idle sweep; a peer that has gone away is
+// found by TCP keepalive instead: after 30 s without traffic, 4 probes 5 s
+// apart, so a vanished client frees its slot in about 50 s.
+#define HTTP_DEBUG_KEEPALIVE_IDLE_MS 30000u
+#define HTTP_DEBUG_KEEPALIVE_INTERVAL_MS 5000u
+#define HTTP_DEBUG_KEEPALIVE_COUNT 4u
+
+// A debug chunk's size line and closing CRLF, at most.
+#define DEBUG_CHUNK_OVERHEAD 16u
+// How often the main loop pushes new debug bytes to `debug tail` clients.
+#define DEBUG_STREAM_DRIVE_MS 50u
 
 typedef enum {
   HC_FREE = 0,
@@ -165,9 +184,10 @@ typedef struct http_conn {
   FIL upload_file;
   bool upload_file_open;
   bool upload_was_overwrite;       // true -> reply 200, false -> 201 Created
+  bool upload_to_temp;             // upload_abs is the temporary file
   uint32_t upload_received;        // bytes already written to file
   char upload_norm[HTTP_PATH_BUF_BYTES];      // for response Location: /api/v1/gemdrive/files<rel>
-  char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // for cleanup f_unlink
+  char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // file being written; for cleanup f_unlink
 
   // Streaming Advanced-Runner load state. Active while
   // state == HC_STREAM_LOAD. Bytes arrive from the HTTP body in pbuf
@@ -371,6 +391,20 @@ static void http_spinTick(void) {
   usbcdc_drain();
 }
 
+// Where a buffered request body goes, and how much of one fits. A rom4 PUT
+// can fill the whole area, more than c->body holds, so it is gathered in
+// c->resp, which nothing uses until the response is written.
+_Static_assert(ROM4_SIZE <= HTTP_RESPONSE_BUF_BYTES,
+               "c->resp must hold a whole rom4 PUT body");
+static char *body_buffer(http_conn_t *c, size_t *cap) {
+  if (c->method == HM_PUT && strcmp(c->path, "/api/v1/rom4") == 0) {
+    *cap = ROM4_SIZE;
+    return c->resp;
+  }
+  *cap = sizeof(c->body);
+  return c->body;
+}
+
 // Traffic in either direction keeps a connection alive for the sweeper.
 static void conn_touch(http_conn_t *c) {
   c->last_activity_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
@@ -529,8 +563,10 @@ static err_t __not_in_flash_func(srv_recv_cb)(void *arg, struct tcp_pcb *pcb, st
   } else if (c->state == HC_READ_BODY) {
     size_t need = c->content_length - c->body_received;
     size_t take = (p->tot_len < need) ? p->tot_len : need;
+    size_t cap;
     if (take > 0) {
-      pbuf_copy_partial(p, c->body + c->body_received, (u16_t)take, 0);
+      pbuf_copy_partial(p, body_buffer(c, &cap) + c->body_received, (u16_t)take,
+                        0);
       c->body_received += take;
     }
     pbuf_free(p);
@@ -727,12 +763,23 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
     return;
   }
 
+  // A path or query cut to fit its buffer names a different file, and a PUT
+  // or DELETE would act on that one, so refuse it rather than truncate.
   char *qmark = strchr(uri, '?');
   if (qmark != NULL) {
     *qmark = '\0';
-    snprintf(c->query, sizeof(c->query), "%s", qmark + 1);
+    int qn = snprintf(c->query, sizeof(c->query), "%s", qmark + 1);
+    if (qn < 0 || (size_t)qn >= sizeof(c->query)) {
+      write_error(c, 414, "URI Too Long", "uri_too_long",
+                  "Query string too long");
+      return;
+    }
   }
-  snprintf(c->path, sizeof(c->path), "%s", uri);
+  int pn = snprintf(c->path, sizeof(c->path), "%s", uri);
+  if (pn < 0 || (size_t)pn >= sizeof(c->path)) {
+    write_error(c, 414, "URI Too Long", "uri_too_long", "URL path too long");
+    return;
+  }
 
   // Headers
   char *p = eol + 2;  // past CRLF
@@ -881,7 +928,9 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
   // first segment).
   bool body_bearing = (c->method == HM_POST) || (c->method == HM_PUT);
   if (body_bearing && c->content_length > 0) {
-    if (c->content_length > HTTP_REQUEST_BODY_BUF_BYTES) {
+    size_t cap;
+    char *body = body_buffer(c, &cap);
+    if (c->content_length > cap) {
       write_error(c, 413, "Payload Too Large", "payload_too_large",
                   "Body too large for this route");
       return;
@@ -889,7 +938,7 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
     size_t leftover = body_leftover;
     if (leftover > c->content_length) leftover = c->content_length;
     if (leftover > 0) {
-      pbuf_copy_partial(seg, c->body, (u16_t)leftover, (u16_t)body_off);
+      pbuf_copy_partial(seg, body, (u16_t)leftover, (u16_t)body_off);
       c->body_received = leftover;
     }
     if (c->body_received >= c->content_length) {
@@ -966,6 +1015,25 @@ static bool query_get(const char *query, const char *key, char *out,
   return false;
 }
 
+// Whether `key` appears in the query at all, with or without a value that
+// query_get() can decode: a caller that changes behaviour on a key's presence
+// must not take an undecodable value for an absent key.
+static bool query_has(const char *query, const char *key) {
+  size_t key_len = strlen(key);
+  const char *p = query;
+  while (*p != '\0') {
+    const char *amp = strchr(p, '&');
+    const char *seg_end = (amp != NULL) ? amp : (p + strlen(p));
+    if ((size_t)(seg_end - p) >= key_len && memcmp(p, key, key_len) == 0 &&
+        (p[key_len] == '=' || p + key_len == seg_end)) {
+      return true;
+    }
+    if (amp == NULL) break;
+    p = amp + 1;
+  }
+  return false;
+}
+
 // --- Path normalisation and jailing ---
 
 // Reads gconfig PARAM_HOSTNAME (used for the API's mDNS name); we
@@ -982,6 +1050,11 @@ static const char *get_gemdrive_folder(void) {
 // separated relative path with leading slash. Collapses "//" and "/.",
 // strips trailing "/". Rejects "..", non-ASCII, and control chars.
 // Result is always "/" or "/foo[/bar...]" — never empty.
+//
+// '\' separates segments exactly like '/'. FatFs treats it as a separator
+// too and follows "..", so splitting on '/' alone let "\.." through to
+// FatFs and out of the GEMDRIVE folder. It also keeps the ST's own form
+// (`GAMES\ARKANOID`) working, and the result never contains a '\'.
 typedef enum {
   NORM_OK = 0,
   NORM_BAD_PATH,
@@ -1003,12 +1076,12 @@ static norm_status_t normalize_rel(const char *rel, char *out,
   out[0] = '\0';
 
   // Skip a single leading slash (we always re-emit one).
-  if (rel[i] == '/') i++;
+  if (rel[i] == '/' || rel[i] == '\\') i++;
 
   while (rel[i] != '\0') {
     // Find next segment end.
     size_t seg_start = i;
-    while (rel[i] != '\0' && rel[i] != '/') {
+    while (rel[i] != '\0' && rel[i] != '/' && rel[i] != '\\') {
       char ch = rel[i];
       if ((unsigned char)ch < 0x20 || (unsigned char)ch >= 0x80) {
         return NORM_BAD_PATH;
@@ -1038,7 +1111,7 @@ static norm_status_t normalize_rel(const char *rel, char *out,
       }
       out[out_len] = '\0';
     }
-    if (rel[i] == '/') i++;
+    if (rel[i] == '/' || rel[i] == '\\') i++;
   }
 
   if (out_len == 0) {
@@ -1362,6 +1435,8 @@ static const char *runner_last_command_str(runner_last_command_t cmd) {
 // commands land.
 static void handle_runner_status(http_conn_t *c) {
   bool active = emul_isRunnerActive();
+  bool tsr = emul_isRunnerTsrMode();
+  bool accessory = emul_isRunnerAccessoryAttached();
   bool busy = emul_isRunnerBusy();
   const char *last_cmd = runner_last_command_str(emul_getRunnerLastCommand());
   const char *last_path = emul_getRunnerLastPath();
@@ -1432,10 +1507,11 @@ static void handle_runner_status(http_conn_t *c) {
     snprintf(last_load_errno_buf, sizeof(last_load_errno_buf), "null");
   }
 
-  static char body[640];
+  static char body[704];
   int n = snprintf(
       body, sizeof(body),
-      "{\"ok\":true,\"active\":%s,\"busy\":%s,\"cwd\":\"%s\","
+      "{\"ok\":true,\"active\":%s,\"tsr\":%s,\"accessory\":%s,"
+      "\"busy\":%s,\"cwd\":\"%s\","
       "\"last_command\":%s%s%s,"
       "\"last_path\":%s%s%s,"
       "\"last_exit_code\":%s,"
@@ -1445,6 +1521,8 @@ static void handle_runner_status(http_conn_t *c) {
       "\"last_load_errno\":%s,"
       "\"last_started_at_ms\":%s,\"last_finished_at_ms\":%s}\n",
       active ? "true" : "false",
+      tsr ? "true" : "false",
+      accessory ? "true" : "false",
       busy ? "true" : "false",
       (cwd != NULL) ? cwd : "",
       (last_cmd != NULL) ? "\"" : "",
@@ -1485,7 +1563,9 @@ static bool runner_resolve_relative(const char *input,
                                                           size_t out_cap) {
   if (input == NULL || out == NULL || out_cap == 0) return false;
   size_t in_len = strlen(input);
-  if (input[0] == '/') {
+  // A leading '\' is absolute too: the m68k gets the path as typed, and
+  // GEMDOS reads `\GAMES` as the drive root's GAMES, not the cwd's.
+  if (input[0] == '/' || input[0] == '\\') {
     if (in_len + 1 > out_cap) return false;
     memcpy(out, input, in_len + 1);
     return true;
@@ -1512,8 +1592,8 @@ static bool runner_resolve_relative(const char *input,
 // Runner sub-region writers. m68k can only READ the cartridge area;
 // the RP populates path / cmdline buffers in APP_FREE so the m68k
 // Runner can dereference them directly when it runs Pexec.
-static uint32_t runner_app_free_address(void) {
-  return (uint32_t)&__rom_in_ram_start__ + CHANDLER_APP_FREE_OFFSET;
+static uintptr_t runner_app_free_address(void) {
+  return (uintptr_t)&__rom_in_ram_start__ + CHANDLER_APP_FREE_OFFSET;
 }
 
 // Byte-pair-swapped write into the cartridge mirror. The bus
@@ -1558,6 +1638,72 @@ static void runner_write_cmdline(const char *cmdline) {
   }
 }
 
+// The Runner's preconditions, one helper each, so every handler refuses with
+// the same code and words. Each writes the error and returns false.
+static bool runner_require_active(http_conn_t *c) {
+  if (emul_isRunnerActive()) return true;
+  write_error(c, 409, "Conflict", "runner_inactive",
+              "Runner is not active; boot via [U], or [G] with the "
+              "GEMDRIVE Runner on");
+  return false;
+}
+
+// In TSR mode the foreground Runner commands are served by DEVOPS.ACC,
+// which GEM only starts once the ST has booted to the desktop. Until it
+// reports in there is nothing on the ST to pick a command up.
+static bool runner_require_accessory(http_conn_t *c) {
+  if (!emul_isRunnerTsrMode() || emul_isRunnerAccessoryAttached()) {
+    return true;
+  }
+  write_error(c, 409, "Conflict", "accessory_not_loaded",
+              "GEMDRIVE Runner: DEVOPS.ACC has not reported in yet; GEM "
+              "starts it once the ST reaches the desktop");
+  return false;
+}
+
+// From `runner reset` until the Runner's HELLO. The reset waits in the
+// sentinel for the hook to take it, and a command written there in that time
+// replaced it: the reset never happened, or it did and the command was lost.
+static bool runner_require_not_restarting(http_conn_t *c) {
+  if (!emul_isRunnerRestarting()) return true;
+  write_error(c, 503, "Service Unavailable", "busy",
+              "Runner is restarting after a reset");
+  return false;
+}
+
+static bool runner_require_idle(http_conn_t *c) {
+  if (!emul_isRunnerBusy()) return true;
+  write_error(c, 503, "Service Unavailable", "busy",
+              "Runner is busy with another command");
+  return false;
+}
+
+// Every foreground command: a Runner, something on the ST to serve the
+// command, and no other command in flight.
+static bool runner_require_foreground(http_conn_t *c) {
+  return runner_require_active(c) && runner_require_not_restarting(c) &&
+         runner_require_accessory(c) && runner_require_idle(c);
+}
+
+// An Advanced Runner command, keeping a foreground command it replaces in
+// the sentinel, to be put back when it is answered (runner.c).
+static void runner_send_adv(uint32_t command) {
+  emul_recordRunnerAdvSent(
+      READ_AND_SWAP_LONGWORD(display_getCommandAddress(), 0));
+  SEND_COMMAND_TO_DISPLAY(command);
+}
+
+// A synchronous command that timed out is still in the sentinel, and the
+// ST would run it whenever it next looks: in TSR mode, as soon as the
+// accessory gets a turn again. Withdraw it, unless an Advanced Runner
+// command has replaced it since. If the ST picked it up just before, its
+// late reply still updates the state.
+static void runner_withdraw_command(uint32_t command) {
+  if (READ_AND_SWAP_LONGWORD(display_getCommandAddress(), 0) == command) {
+    SEND_COMMAND_TO_DISPLAY(0);
+  }
+}
+
 // POST /api/v1/runner/run —
 //
 // JSON body: {"path": "<rel>", "cmdline": "<≤127>"}.
@@ -1568,19 +1714,7 @@ static void runner_write_cmdline(const char *cmdline) {
 // sentinel. The m68k's Pexec result is reported asynchronously via
 // the chandler RUNNER_CMD_DONE_EXECUTE callback (runner.c).
 static void handle_runner_run(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_foreground(c)) return;
   if (c->content_length == 0) {
     write_error(c, 411, "Length Required", "length_required",
                 "JSON body required");
@@ -1710,19 +1844,7 @@ static void handle_runner_run(http_conn_t *c) {
 // outer timeout as a generous worst-case.
 #define RUNNER_LOAD_TIMEOUT_US 10000000
 static void handle_runner_load(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_foreground(c)) return;
   if (emul_isRunnerLoadPending()) {
     write_error(c, 409, "Conflict", "program_already_loaded",
                 "A program is already loaded; exec it or reset Runner first");
@@ -1835,6 +1957,7 @@ static void handle_runner_load(http_conn_t *c) {
       // errno so the RP-side state stays consistent (busy=false,
       // pendingBasepage=0, load errno populated).
       emul_recordRunnerLoadDone(0, fail_ms);
+      runner_withdraw_command(RUNNER_CMD_LOAD);
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 10 s");
       return;
@@ -1876,19 +1999,7 @@ static void handle_runner_load(http_conn_t *c) {
 // arrives asynchronously via DONE_EXEC and surfaces on the
 // next /runner/status as last_exit_code.
 static void handle_runner_exec(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_foreground(c)) return;
   if (!emul_isRunnerLoadPending()) {
     write_error(c, 409, "Conflict", "no_program_loaded",
                 "No program is loaded; call /runner/load first");
@@ -1929,19 +2040,7 @@ static void handle_runner_exec(http_conn_t *c) {
 // no_program_loaded if nothing to free.
 #define RUNNER_UNLOAD_TIMEOUT_US 5000000
 static void handle_runner_unload(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_foreground(c)) return;
   if (!emul_isRunnerLoadPending()) {
     write_error(c, 409, "Conflict", "no_program_loaded",
                 "No program is loaded; nothing to unload");
@@ -1963,6 +2062,7 @@ static void handle_runner_unload(http_conn_t *c) {
       // Synthetic timeout failure — keeps state consistent
       // (busy=false, load errno populated, basepage preserved).
       emul_recordRunnerUnloadDone(-1, fail_ms);
+      runner_withdraw_command(RUNNER_CMD_UNLOAD);
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 5 s");
       return;
@@ -2002,19 +2102,7 @@ static void handle_runner_unload(http_conn_t *c) {
 // m68k's Dsetpath result lands asynchronously via the chandler
 // RUNNER_CMD_DONE_CD callback (runner.c).
 static void handle_runner_cd(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_foreground(c)) return;
   if (c->content_length == 0) {
     write_error(c, 411, "Length Required", "length_required",
                 "JSON body required");
@@ -2147,19 +2235,15 @@ static void runner_write_rez(uint16_t rez) {
 // with the requested rez. Errno (i32) returns via RUNNER_CMD_DONE_RES
 // and surfaces as `last_res_errno` in the status envelope.
 static void handle_runner_res(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
+  if (!runner_require_active(c)) return;
+  if (emul_isRunnerTsrMode()) {
+    write_error(c, 409, "Conflict", "unsupported_in_tsr",
+                "GEMDRIVE Runner: changing resolution under GEM is not "
+                "supported");
     return;
   }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
-    return;
-  }
+  if (!runner_require_not_restarting(c)) return;
+  if (!runner_require_idle(c)) return;
   if (c->content_length == 0) {
     write_error(c, 411, "Length Required", "length_required",
                 "JSON body required");
@@ -2238,11 +2322,8 @@ static void handle_runner_res(http_conn_t *c) {
 //
 // No busy-lock gate — escaping wedged state is the whole point.
 static void handle_runner_adv_jump(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
+  if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
   if (emul_getRunnerAdvHookVector() != RUNNER_HOOK_VECTOR_VBL) {
     write_error(c, 409, "Conflict", "wrong_hook",
                 "adv jump requires the VBL hook ($70). Switch "
@@ -2295,13 +2376,13 @@ static void handle_runner_adv_jump(http_conn_t *c) {
 
   // Stash the address in shared-var slot 17 so the m68k VBL ISR can
   // read it indirectly when RUNNER_ADV_CMD_JUMP arrives.
-  uint32_t base = (uint32_t)&__rom_in_ram_start__;
+  uintptr_t base = (uintptr_t)&__rom_in_ram_start__;
   SET_SHARED_VAR(17 /* RUNNER_SVAR_ADV_JUMP_ADDR */, (uint32_t)addr,
                  base, CHANDLER_SHARED_VARIABLES_OFFSET);
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerCommand(RUNNER_LAST_JUMP, now_ms);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_JUMP);
+  runner_send_adv(RUNNER_ADV_CMD_JUMP);
 
   char body[80];
   int n = snprintf(body, sizeof(body),
@@ -2337,6 +2418,10 @@ static void handle_runner_adv_jump(http_conn_t *c) {
 //   - Target range must lie above 0x800 (system area) and below
 //     the snapshot's phystop (writable RAM only).
 #define ADV_LOAD_CHUNK_SIZE   8192u
+#define ADV_LOAD_BUF_OFFSET   0x4000u  // in APP_FREE
+_Static_assert(CHANDLER_APP_FREE_OFFSET + ADV_LOAD_BUF_OFFSET +
+                       ADV_LOAD_CHUNK_SIZE <= ROM4_OFFSET,
+               "the adv load staging buffer runs into the rom4 area");
 #define ADV_LOAD_TIMEOUT_US   1000000
 
 static uint8_t *adv_load_buf_base(void) {
@@ -2344,7 +2429,7 @@ static uint8_t *adv_load_buf_base(void) {
   // 0x4000; APP_FREE is 46 KB so 0x4000..0x6000 (8 KB) is comfortably
   // inside the arena and clear of the GEMDRIVE / Runner-meta block
   // (which ends below 0x1A00).
-  return (uint8_t *)(runner_app_free_address() + 0x4000u);
+  return (uint8_t *)(runner_app_free_address() + ADV_LOAD_BUF_OFFSET);
 }
 
 // Byte-pair-swapped append: drop `n` bytes from `p` (starting at
@@ -2391,7 +2476,7 @@ static bool adv_load_drain_pbuf(http_conn_t *c, struct pbuf *p, size_t off,
 // the destination cursor and reset the chunk cursor. Returns false
 // on per-chunk timeout (1 s).
 static bool adv_load_dispatch_chunk(http_conn_t *c) {
-  uint32_t base = (uint32_t)&__rom_in_ram_start__;
+  uintptr_t base = (uintptr_t)&__rom_in_ram_start__;
   uint32_t len = c->adv_load_chunk_pos;
   if (len == 0) return true;
   emul_clearRunnerAdvLoadAck();
@@ -2399,7 +2484,7 @@ static bool adv_load_dispatch_chunk(http_conn_t *c) {
                  base, CHANDLER_SHARED_VARIABLES_OFFSET);
   SET_SHARED_VAR(19 /* SHARED_VAR_ADV_LOAD_LEN */, len, base,
                  CHANDLER_SHARED_VARIABLES_OFFSET);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_LOAD_CHUNK);
+  runner_send_adv(RUNNER_ADV_CMD_LOAD_CHUNK);
   absolute_time_t deadline =
       delayed_by_us(get_absolute_time(), ADV_LOAD_TIMEOUT_US);
   while (!emul_isRunnerAdvLoadAcked()) {
@@ -2444,11 +2529,8 @@ static void adv_load_finish_ok(http_conn_t *c) {
 // already written).
 static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
                                         size_t body_off, size_t leftover) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return false;
-  }
+  if (!runner_require_active(c)) return false;
+  if (!runner_require_not_restarting(c)) return false;
   if (emul_getRunnerAdvHookVector() != RUNNER_HOOK_VECTOR_VBL) {
     write_error(c, 409, "Conflict", "wrong_hook",
                 "adv load requires the VBL hook ($70). Switch "
@@ -2518,16 +2600,15 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
   runner_meminfo_t snap;
   if (!emul_isRunnerMeminfoReady() || !emul_getRunnerMeminfo(&snap)) {
     uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-    emul_recordRunnerMeminfoSubmit(now_ms);
-    SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
+    emul_recordRunnerMeminfoSubmit(now_ms, false);
+    runner_send_adv(RUNNER_ADV_CMD_MEMINFO);
     absolute_time_t deadline =
         delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
     while (!emul_isRunnerMeminfoReady()) {
       http_spinTick();
       if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
-        runner_meminfo_t empty = {0};
         uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-        emul_recordRunnerMeminfoDone(&empty, fail_ms);
+        emul_recordRunnerMeminfoTimeout(fail_ms);
         write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                     "Runner did not respond to meminfo within 1 s");
         return false;
@@ -2581,15 +2662,12 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
 // Intentionally skips the busy-lock gate — the busy state is what
 // we want to escape (a wedged Pexec'd program holds it set forever).
 static void handle_runner_adv_meminfo(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
+  if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-  emul_recordRunnerMeminfoSubmit(now_ms);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
+  emul_recordRunnerMeminfoSubmit(now_ms, false);
+  runner_send_adv(RUNNER_ADV_CMD_MEMINFO);
 
   absolute_time_t deadline =
       delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
@@ -2597,8 +2675,7 @@ static void handle_runner_adv_meminfo(http_conn_t *c) {
     http_spinTick();
     if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
       uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-      runner_meminfo_t empty = {0};
-      emul_recordRunnerMeminfoDone(&empty, fail_ms);
+      emul_recordRunnerMeminfoTimeout(fail_ms);
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 1 s");
       return;
@@ -2721,25 +2798,44 @@ static void handle_debug_status(http_conn_t *c) {
 // the public ABI is "you get exactly what was emitted", so
 // octet-stream is honest.
 static void stream_debug_drive(http_conn_t *c) {
-  // Pull as many bytes as we can fit in c->resp (re-used as a
-  // scratch buffer for the chunk body).
-  uint8_t *buf = (uint8_t *)c->resp;
-  uint32_t take = debugcap_cursor_pull(&c->debug_cursor, buf,
-                                       (uint32_t)sizeof(c->resp));
-  if (take == 0) {
-    // Nothing to send right now. Don't emit a zero-length chunk
-    // (that's the chunked terminator and would close the stream).
-    // Just return and wait for the next sent_cb / poll_cb fire.
-    // The lwIP poll callback (~16 s default sweeper) will keep
-    // the connection alive even when fully idle; meanwhile any
-    // emit on the producer side will eventually surface here on
-    // a subsequent drive-call.
+  // Take bytes out of the ring only when the whole chunk fits in the send
+  // buffer: pulled and then refused (ERR_MEM), they were gone, and the stream
+  // was closed for it. Left in the ring, they go on the next drive. A chunk is
+  // its size line, the bytes and a CRLF; three writes need three queue slots.
+  u16_t room = tcp_sndbuf(c->pcb);
+  if (room <= DEBUG_CHUNK_OVERHEAD ||
+      tcp_sndqueuelen(c->pcb) + 3 > TCP_SND_QUEUELEN) {
     return;
   }
-
+  uint32_t max = (uint32_t)room - DEBUG_CHUNK_OVERHEAD;
+  if (max > (uint32_t)sizeof(c->resp)) max = (uint32_t)sizeof(c->resp);
+  uint8_t *buf = (uint8_t *)c->resp;
+  uint32_t take = debugcap_cursor_pull(&c->debug_cursor, buf, max);
+  if (take == 0) {
+    // Nothing new. No zero-length chunk: that is the terminator, and it
+    // would end the stream.
+    return;
+  }
   if (stream_send_chunk(c, (const char *)buf, (size_t)take) != ERR_OK) {
     conn_close(c);
-    return;
+  }
+}
+
+void http_server_driveStreams(void) {
+  // The debug stream was only driven from lwIP's sent and poll callbacks:
+  // with nothing in flight there is no sent callback, and poll comes every
+  // 4 s, so bytes the ST emitted reached a quiet `debug tail` up to 4 s late.
+  static uint32_t lastDriveMs;
+  uint32_t now = (uint32_t)to_ms_since_boot(get_absolute_time());
+  if (now - lastDriveMs < DEBUG_STREAM_DRIVE_MS) return;
+  lastDriveMs = now;
+  for (size_t i = 0; i < HTTP_SERVER_MAX_CONNECTIONS; i++) {
+    http_conn_t *c = &g_conns[i];
+    if (c->state == HC_STREAM_DEBUG && c->pcb != NULL) {
+      stream_debug_drive(c);
+      // Outside an lwIP callback nobody returns ERR_ABRT for us.
+      (void)conn_takeAborted();
+    }
   }
 }
 
@@ -2765,9 +2861,9 @@ static void handle_debug_log(http_conn_t *c) {
   }
   tcp_output(c->pcb);
 
-  // HEAD: emit the chunked terminator and close.
+  // HEAD: the headers and nothing else. Not even the chunked terminator,
+  // which is part of a body a HEAD answer must not have.
   if (c->is_head) {
-    (void)stream_send_terminator(c);
     conn_close(c);
     return;
   }
@@ -2778,11 +2874,162 @@ static void handle_debug_log(http_conn_t *c) {
 
   c->state = HC_STREAM_DEBUG;
 
+  // The idle sweep spares this stream, which can be quiet for hours, so a
+  // client that went away without closing (asleep, off the network) kept its
+  // connection slot until the next reboot. With keepalive, lwIP asks the
+  // peer after a quiet spell and aborts the connection when it stops
+  // answering; srv_err_cb then frees the slot.
+  ip_set_option(c->pcb, SOF_KEEPALIVE);
+  c->pcb->keep_idle = HTTP_DEBUG_KEEPALIVE_IDLE_MS;
+  c->pcb->keep_intvl = HTTP_DEBUG_KEEPALIVE_INTERVAL_MS;
+  c->pcb->keep_cnt = HTTP_DEBUG_KEEPALIVE_COUNT;
+
   // Kick the first drive immediately — if there are bytes already
   // queued (unlikely for a freshly-snapshotted cursor, but cheap
   // to check), they go out without waiting for sent_cb. Otherwise
   // it's a no-op and the next sent_cb / poll_cb picks up.
   stream_debug_drive(c);
+}
+
+// --- rom4 area ---
+//
+// 1 KB of the cartridge window that the workstation writes and any ST
+// program reads (rom4.h). No mode, Runner or busy gate: the area is
+// there from RP boot in every mode.
+
+// One frame's header: [u16 offset][u16 length], big-endian.
+static void rom4_frame_header(const uint8_t *p, uint32_t *offset,
+                              uint32_t *len) {
+  *offset = ((uint32_t)p[0] << 8) | p[1];
+  *len = ((uint32_t)p[2] << 8) | p[3];
+}
+
+// PUT /api/v1/rom4?offset=N  — the body is one write at offset N.
+// PUT /api/v1/rom4           — the body is frames
+//                               [u16 offset][u16 length][length bytes],
+//                               applied in order.
+// Offsets are relative to the area. The body, gathered in c->resp (see
+// body_buffer), is checked whole before any of it is written, so a bad
+// request changes nothing.
+static void handle_rom4_put(http_conn_t *c) {
+  const uint8_t *body = (const uint8_t *)c->resp;
+  size_t len = c->content_length;
+  uint32_t writes = 0;
+  char offset_str[24];
+  if (!c->has_content_length) {
+    write_error(c, 411, "Length Required", "length_required",
+                "Content-Length required");
+    return;
+  }
+  if (query_has(c->query, "offset")) {
+    // Present but not decodable (a bad %-escape, too long) is a bad offset,
+    // not frame mode: the body would have been written as frames.
+    char *endp = NULL;
+    unsigned long offset = 0;
+    bool decoded =
+        query_get(c->query, "offset", offset_str, sizeof(offset_str));
+    if (decoded) offset = strtoul(offset_str, &endp, 0);
+    if (!decoded || offset_str[0] == '\0' || *endp != '\0') {
+      write_error(c, 400, "Bad Request", "bad_request",
+                  "Could not parse `offset` as integer");
+      return;
+    }
+    if (!rom4_write((uint32_t)offset, body, (uint32_t)len)) {
+      write_error(c, 400, "Bad Request", "out_of_range",
+                  "offset + body length is past the end of the area");
+      return;
+    }
+    writes = 1;
+  } else {
+    uint32_t offset = 0, n = 0;
+    for (size_t pos = 0; pos < len; pos += 4 + n, writes++) {
+      if (len - pos < 4) {
+        write_error(c, 400, "Bad Request", "bad_request",
+                    "Truncated frame header");
+        return;
+      }
+      rom4_frame_header(body + pos, &offset, &n);
+      if (n > len - pos - 4) {
+        write_error(c, 400, "Bad Request", "bad_request",
+                    "Frame length runs past the end of the body");
+        return;
+      }
+      if (offset > ROM4_SIZE || n > ROM4_SIZE - offset) {
+        write_error(c, 400, "Bad Request", "out_of_range",
+                    "Frame runs past the end of the area");
+        return;
+      }
+    }
+    for (size_t pos = 0; pos < len; pos += 4 + n) {
+      rom4_frame_header(body + pos, &offset, &n);
+      rom4_write(offset, body + pos + 4, n);
+    }
+  }
+  char resp[64];
+  int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"writes\":%lu}\n",
+                   (unsigned long)writes);
+  if (n < 0) n = 0;
+  write_response(c, 200, "OK", "application/json", resp, (size_t)n);
+}
+
+// GET /api/v1/rom4 —
+//   {"ok":true,"address":<ST address>,"size":<bytes>,"magic":<slot 20>}
+// PUT /api/v1/rom4 — handle_rom4_put.
+static void handle_rom4(http_conn_t *c) {
+  if (c->method == HM_PUT) {
+    handle_rom4_put(c);
+    return;
+  }
+  char body[96];
+  int n = snprintf(body, sizeof(body),
+                   "{\"ok\":true,\"address\":%lu,\"size\":%u,"
+                   "\"magic\":%lu}\n",
+                   (unsigned long)rom4_getAddress(), (unsigned)ROM4_SIZE,
+                   (unsigned long)ROM4_MAGIC);
+  if (n < 0) n = 0;
+  write_response(c, 200, "OK", "application/json", body, (size_t)n);
+}
+
+// GET /api/v1/rom4/data — the whole area, ROM4_SIZE bytes in ST order.
+//
+// Headers and body together are more than c->resp holds, so they go to
+// lwIP as two copied writes. An idle connection's send buffer takes both;
+// a fuller one gets a 503 rather than a body cut short.
+static void handle_rom4_data(http_conn_t *c) {
+  if (c->is_head) {
+    write_response(c, 200, "OK", "application/octet-stream", NULL, ROM4_SIZE);
+    return;
+  }
+  int n = snprintf(c->resp, sizeof(c->resp),
+                   "HTTP/1.1 200 OK\r\n"
+                   "Server: md-devops/%s\r\n"
+                   "Connection: close\r\n"
+                   "Content-Type: application/octet-stream\r\n"
+                   "Content-Length: %u\r\n"
+                   "\r\n",
+                   RELEASE_VERSION, (unsigned)ROM4_SIZE);
+  if (n < 0 || (size_t)n >= sizeof(c->resp)) {
+    conn_close(c);
+    return;
+  }
+  if (tcp_sndbuf(c->pcb) < (size_t)n + ROM4_SIZE ||
+      tcp_write(c->pcb, c->resp, (u16_t)n,
+                TCP_WRITE_FLAG_COPY | TCP_WRITE_FLAG_MORE) != ERR_OK) {
+    write_error(c, 503, "Service Unavailable", "busy", "Send buffer full");
+    return;
+  }
+  rom4_read((uint8_t *)c->resp);
+  if (tcp_write(c->pcb, c->resp, (u16_t)ROM4_SIZE, TCP_WRITE_FLAG_COPY) !=
+      ERR_OK) {
+    conn_close(c);  // the headers are already queued
+    return;
+  }
+  tcp_output(c->pcb);
+  // Close once the peer has acknowledged both writes (srv_sent_cb).
+  c->resp_len = (size_t)n + ROM4_SIZE;
+  c->resp_sent = 0;
+  c->resp_queued = true;
+  c->state = HC_WRITE_RESPONSE;
 }
 
 // GET /api/v1/runner/meminfo —
@@ -2798,23 +3045,21 @@ static void handle_debug_log(http_conn_t *c) {
 // config), and a simple "decoded" boolean derived from the banks.
 #define RUNNER_MEMINFO_TIMEOUT_US 1000000
 static void handle_runner_meminfo(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
-  if (emul_isRunnerBusy()) {
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n",
-                      "{\"ok\":false,\"code\":\"busy\","
-                      "\"message\":\"Runner is busy with another command\"}\n",
-                      0);
+  if (!runner_require_active(c)) return;
+  if (!runner_require_not_restarting(c)) return;
+  if (!runner_require_idle(c)) return;
+  // HEAD asks whether the answer is there, not for the ST to be stopped and
+  // asked: no round trip.
+  if (c->is_head) {
+    write_response(c, 200, "OK", "application/json", NULL, 0);
     return;
   }
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-  emul_recordRunnerMeminfoSubmit(now_ms);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_CMD_MEMINFO);
+  emul_recordRunnerMeminfoSubmit(now_ms, true);
+  // TSR mode has no poll loop; the interrupt hook sends the same reply.
+  SEND_COMMAND_TO_DISPLAY(emul_isRunnerTsrMode() ? RUNNER_ADV_CMD_MEMINFO
+                                                 : RUNNER_CMD_MEMINFO);
 
   absolute_time_t deadline =
       delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
@@ -2823,8 +3068,7 @@ static void handle_runner_meminfo(http_conn_t *c) {
     if (absolute_time_diff_us(get_absolute_time(), deadline) <= 0) {
       // Timeout — clear busy and report.
       uint32_t fail_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
-      runner_meminfo_t empty = {0};
-      emul_recordRunnerMeminfoDone(&empty, fail_ms);  // unblocks busy
+      emul_recordRunnerMeminfoTimeout(fail_ms);  // unblocks busy
       write_error(c, 504, "Gateway Timeout", "gateway_timeout",
                   "Runner did not respond within 1 s");
       return;
@@ -2870,11 +3114,7 @@ static void handle_runner_meminfo(http_conn_t *c) {
 // we want to escape. 409 runner_inactive when the user hasn't
 // picked [U] at boot.
 static void handle_runner_reset(http_conn_t *c) {
-  if (!emul_isRunnerActive()) {
-    write_error(c, 409, "Conflict", "runner_inactive",
-                "Runner mode is not active; boot via [U] first");
-    return;
-  }
+  if (!runner_require_active(c)) return;
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerCommand(RUNNER_LAST_RESET, now_ms);
   SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_RESET);
@@ -2919,6 +3159,74 @@ static bool body_appendf(char *body, size_t cap, size_t *len,
 // and DEVOPS_LWIP_STATS, also lwIP's pool counters as [used, max, err].
 // See docs/api.md for the field reference. Not time-critical, so it stays
 // in flash, unlike the rest of this file.
+// The machine's family from its _MCH cookie. TOS 1.00 to 1.04 have no
+// cookie jar, and an ST, a Mega ST or an STE on TOS 1.06 publish nothing
+// more than 0: "st" says ST-class, not which one.
+static const char *machine_name(uint32_t mch) {
+  switch (mch) {
+    case 0x00000000u:
+      return "st";
+    case 0x00010000u:
+      return "ste";
+    case 0x00010010u:
+      return "megaste";
+    case 0x00020000u:
+      return "tt";
+    case 0x00030000u:
+      return "falcon";
+    default:
+      return NULL;
+  }
+}
+
+// GET /api/v1/system/machine: what the ST told the cartridge about itself
+// at its last boot. Until it has, since the RP started, every field but
+// checked_in is null.
+static void handle_system_machine(http_conn_t *c) {
+  gemdrive_machine_t m;
+  gemdrive_getMachine(&m);
+  static char body[512];
+  size_t len = 0;
+  bool fits;
+  if (!m.checkedIn) {
+    fits = body_appendf(body, sizeof(body), &len,
+                        "{\"ok\":true,\"checked_in\":false,\"mch\":null,"
+                        "\"machine\":null,\"tos\":null,\"phystop\":null,"
+                        "\"ram_kb\":null,\"phystop_mismatch\":null,"
+                        "\"screen_base\":null}\n");
+  } else {
+    const char *name = machine_name(m.machine);
+    char nameJson[16] = "null";
+    if (name != NULL) snprintf(nameJson, sizeof(nameJson), "\"%s\"", name);
+    char ramJson[12] = "null";
+    if (m.totalRamKb != 0) snprintf(ramJson, sizeof(ramJson), "%lu", (unsigned long)m.totalRamKb);
+    char tos[160] = "null";
+    if (m.tosKnown) {
+      // os_version and os_date are BCD: $0104 is 1.04, $04061989 is 1989-04-06.
+      snprintf(tos, sizeof(tos),
+               "{\"version\":\"%X.%02X\",\"date\":\"%04lX-%02lX-%02lX\","
+               "\"country\":%u,\"pal\":%s}",
+               (unsigned)(m.tosVersion >> 8), (unsigned)(m.tosVersion & 0xFFu),
+               (unsigned long)(m.tosDate & 0xFFFFu), (unsigned long)(m.tosDate >> 24),
+               (unsigned long)((m.tosDate >> 16) & 0xFFu), (unsigned)(m.tosConf >> 1),
+               (m.tosConf & 1u) ? "true" : "false");
+    }
+    fits = body_appendf(body, sizeof(body), &len,
+                        "{\"ok\":true,\"checked_in\":true,\"mch\":\"0x%08lx\","
+                        "\"machine\":%s,\"tos\":%s,\"phystop\":%lu,\"ram_kb\":%s,"
+                        "\"phystop_mismatch\":%s,\"screen_base\":%lu}\n",
+                        (unsigned long)m.machine, nameJson, tos, (unsigned long)m.phystop,
+                        ramJson, m.phystopMismatch ? "true" : "false",
+                        (unsigned long)m.screenBase);
+  }
+  if (!fits) {
+    write_error(c, 500, "Internal Server Error", "internal",
+                "Machine report does not fit the response buffer");
+    return;
+  }
+  write_response(c, 200, "OK", "application/json", body, len);
+}
+
 static void handle_system_health(http_conn_t *c) {
   health_report_t r;
   health_getReport(&r);
@@ -3269,6 +3577,23 @@ static void handle_files_list(http_conn_t *c) {
     return;
   }
 
+  // Canonical normalised path to echo in the envelope, and the first
+  // chunk's envelope opener. Built before anything is opened or sent, so a
+  // path that does not fit is still an error response, not a 200 that
+  // closes with no body.
+  static char norm[HTTP_PATH_BUF_BYTES];
+  if (normalize_rel(rel, norm, sizeof(norm)) != NORM_OK) {
+    norm[0] = '/';
+    norm[1] = '\0';
+  }
+  static char prefix[HTTP_ONE_PATH_BODY_BYTES];
+  int pn = snprintf(prefix, sizeof(prefix),
+                    "{\"ok\":true,\"path\":\"%s\",\"entries\":[", norm);
+  if (pn < 0 || (size_t)pn >= sizeof(prefix)) {
+    write_error(c, 400, "Bad Request", "bad_path", "Path too long");
+    return;
+  }
+
   FILINFO info;
   FRESULT fr = f_stat(abs_path, &info);
   if (fr == FR_NO_FILE || fr == FR_NO_PATH) {
@@ -3298,13 +3623,6 @@ static void handle_files_list(http_conn_t *c) {
   c->stream_truncated = false;
   c->stream_body_done = false;
 
-  // Canonical normalised path to echo in the envelope.
-  static char norm[HTTP_PATH_BUF_BYTES];
-  if (normalize_rel(rel, norm, sizeof(norm)) != NORM_OK) {
-    norm[0] = '/';
-    norm[1] = '\0';
-  }
-
   // Send status line + headers (chunked encoding, no Content-Length).
   int hn = snprintf(c->resp, sizeof(c->resp),
                     "HTTP/1.1 200 OK\r\n"
@@ -3325,21 +3643,14 @@ static void handle_files_list(http_conn_t *c) {
     return;
   }
 
-  // HEAD: emit the chunked terminator and close.
+  // HEAD: the headers and nothing else. Not even the chunked terminator,
+  // which is part of a body a HEAD answer must not have.
   if (c->is_head) {
-    (void)stream_send_terminator(c);
     conn_close(c);
     return;
   }
 
   // First chunk: envelope opener + first batch of entries.
-  char prefix[80];
-  int pn = snprintf(prefix, sizeof(prefix),
-                    "{\"ok\":true,\"path\":\"%s\",\"entries\":[", norm);
-  if (pn < 0 || (size_t)pn >= sizeof(prefix)) {
-    conn_close(c);
-    return;
-  }
   size_t body_len =
       stream_build_body(c, prefix, c->resp, sizeof(c->resp));
   if (stream_send_chunk(c, c->resp, body_len) != ERR_OK) {
@@ -3445,10 +3756,11 @@ static void handle_folder_create(http_conn_t *c, const char *url_rel) {
     return;
   }
 
-  char body[200];
+  char body[HTTP_ONE_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body), "{\"ok\":true,\"path\":\"%s\"}\n",
                    norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   char extra[256];
   int en = snprintf(extra, sizeof(extra),
                     "Location: /api/v1/gemdrive/folders%s\r\n", norm);
@@ -3572,11 +3884,12 @@ static void handle_folder_rename(http_conn_t *c, const char *url_rel) {
 
   // No-op rename.
   if (strcmp(src_norm, dst_norm) == 0) {
-    char body[256];
+    char body[HTTP_TWO_PATH_BODY_BYTES];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                      dst_norm);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
     return;
   }
@@ -3632,11 +3945,12 @@ static void handle_folder_rename(http_conn_t *c, const char *url_rel) {
     return;
   }
 
-  char body[400];
+  char body[HTTP_TWO_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                    dst_norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   write_response(c, 200, "OK", "application/json", body, (size_t)n);
 }
 
@@ -3700,13 +4014,8 @@ static void handle_file_download(http_conn_t *c,
   // Body-stream lock. A streaming GET counts as a body request; if
   // another download or upload is already in flight, return 503.
   if (g_body_stream_busy) {
-    char body[160];
-    int n = snprintf(body, sizeof(body),
-                     "{\"ok\":false,\"code\":\"busy\","
-                     "\"message\":\"Another body request is in progress\"}\n");
-    if (n < 0) n = 0;
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n", body, (size_t)n);
+    write_error(c, 503, "Service Unavailable", "busy",
+                "Another body request is in progress");
     return;
   }
 
@@ -3912,6 +4221,57 @@ static void handle_file_download(http_conn_t *c,
 // HC_STREAM_UPLOAD and srv_recv_cb's upload branch keeps writing
 // each pbuf chunk to the file until Content-Length bytes are in.
 
+// An overwrite is written to a temporary file in the target's folder and
+// only replaces the target once the whole body is on the card:
+// FA_CREATE_ALWAYS on the target itself truncated it before any byte
+// arrived, and an aborted upload then deleted it. The ST sees the folder
+// as its GEMDRIVE drive, so the name is a valid 8.3 name; the digit is
+// the connection's slot.
+_Static_assert(HTTP_SERVER_MAX_CONNECTIONS <= 10,
+               "upload temporary names carry a one-digit slot");
+
+static bool upload_temp_path(const http_conn_t *c, const char *abs_path,
+                             char *out, size_t out_cap) {
+  const char *slash = strrchr(abs_path, '/');
+  int dir_len = (slash != NULL) ? (int)(slash - abs_path) : 0;
+  int n = snprintf(out, out_cap, "%.*s/UPLOAD~%u.TMP", dir_len, abs_path,
+                   (unsigned)(c - g_conns));
+  return n > 0 && (size_t)n < out_cap;
+}
+
+// Replace the target with the finished temporary file. Returns false
+// after writing the error response. The temporary file is removed on
+// failure, unless the target is already gone and it is the only copy.
+static bool upload_replace_target(http_conn_t *c) {
+  static char final_abs[HTTP_FAT_PATH_BUF_BYTES];
+  if (resolve_jail(c->upload_norm, final_abs, sizeof(final_abs)) !=
+      NORM_OK) {
+    f_unlink(c->upload_abs);
+    write_error(c, 500, "Internal Server Error", "internal_error",
+                "Upload target no longer resolves; upload discarded");
+    return false;
+  }
+  FRESULT fr = f_unlink(final_abs);
+  if (fr != FR_OK && fr != FR_NO_FILE) {
+    f_unlink(c->upload_abs);
+    if (fr == FR_DENIED || fr == FR_LOCKED) {
+      write_error(c, 409, "Conflict", "conflict",
+                  "File is open elsewhere or marked read-only; "
+                  "upload discarded");
+    } else {
+      write_fs_error(c, fr, "f_unlink failed; upload discarded");
+    }
+    return false;
+  }
+  fr = f_rename(c->upload_abs, final_abs);
+  if (fr != FR_OK) {
+    write_fs_error(c, fr,
+                   "f_rename failed; upload kept under its temporary name");
+    return false;
+  }
+  return true;
+}
+
 // Send the success response. Closes the FIL cleanly first so
 // conn_close's interrupted-upload cleanup path (which unlinks) does
 // NOT fire on success. If f_close fails we surface a 500 and unlink
@@ -3937,12 +4297,14 @@ static void upload_finish_ok(http_conn_t *c) {
                 "f_close failed; partial upload removed");
     return;
   }
+  if (c->upload_to_temp && !upload_replace_target(c)) return;
   uint32_t size = c->upload_received;
-  char body[200];
+  char body[HTTP_ONE_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"path\":\"%s\",\"size\":%lu}\n",
                    c->upload_norm, (unsigned long)size);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   if (c->upload_was_overwrite) {
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
   } else {
@@ -3963,15 +4325,18 @@ static void upload_finish_ok(http_conn_t *c) {
 // itself and the caller should just return.
 static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
                                     size_t body_off, size_t leftover) {
+  // A streaming PUT is dispatched before route(), so it makes route()'s
+  // no-card check itself: without a card it went on to f_stat and answered
+  // whatever that failed with.
+  if (!sdcard_isMounted()) {
+    write_no_card(c);
+    return false;
+  }
+
   // Single-streamer lock.
   if (g_body_stream_busy) {
-    char body[160];
-    int n = snprintf(body, sizeof(body),
-                     "{\"ok\":false,\"code\":\"busy\","
-                     "\"message\":\"Another body request is in progress\"}\n");
-    if (n < 0) n = 0;
-    write_response_ex(c, 503, "Service Unavailable", "application/json",
-                      "Retry-After: 1\r\n", body, (size_t)n);
+    write_error(c, 503, "Service Unavailable", "busy",
+                "Another body request is in progress");
     return false;
   }
 
@@ -4058,8 +4423,20 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
     return false;
   }
 
+  // An overwrite goes to the temporary file (see upload_temp_path). A
+  // target that is itself named like it is written in place.
+  const char *write_path = abs_path;
+  static char temp_path[HTTP_FAT_PATH_BUF_BYTES];
+  if (exists) {
+    if (!upload_temp_path(c, abs_path, temp_path, sizeof(temp_path))) {
+      write_path_error(c, NORM_TOO_LONG);
+      return false;
+    }
+    if (strcmp(temp_path, abs_path) != 0) write_path = temp_path;
+  }
+
   // Open for write. FA_CREATE_ALWAYS creates a new file or truncates.
-  fr = f_open(&c->upload_file, abs_path, FA_WRITE | FA_CREATE_ALWAYS);
+  fr = f_open(&c->upload_file, write_path, FA_WRITE | FA_CREATE_ALWAYS);
   if (fr == FR_NO_PATH) {
     write_error(c, 404, "Not Found", "not_found",
                 "Parent folder does not exist");
@@ -4071,16 +4448,17 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
   }
   c->upload_file_open = true;
   c->upload_was_overwrite = exists;
+  c->upload_to_temp = (write_path != abs_path);
   c->upload_received = 0;
   // Stash the canonical path for the response Location header.
   size_t nlen = strlen(norm);
   if (nlen >= sizeof(c->upload_norm)) nlen = sizeof(c->upload_norm) - 1;
   memcpy(c->upload_norm, norm, nlen);
   c->upload_norm[nlen] = '\0';
-  // Stash the absolute on-disk path for cleanup unlink on abort.
-  size_t alen = strlen(abs_path);
+  // Stash the file being written for cleanup unlink on abort.
+  size_t alen = strlen(write_path);
   if (alen >= sizeof(c->upload_abs)) alen = sizeof(c->upload_abs) - 1;
-  memcpy(c->upload_abs, abs_path, alen);
+  memcpy(c->upload_abs, write_path, alen);
   c->upload_abs[alen] = '\0';
 
   // Acquire body-stream lock — released by upload_finish_ok or
@@ -4242,11 +4620,12 @@ static void handle_file_rename(http_conn_t *c,
 
   // No-op rename.
   if (strcmp(src_norm, dst_norm) == 0) {
-    char body[256];
+    char body[HTTP_TWO_PATH_BODY_BYTES];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                      dst_norm);
     if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
     write_response(c, 200, "OK", "application/json", body, (size_t)n);
     return;
   }
@@ -4277,11 +4656,12 @@ static void handle_file_rename(http_conn_t *c,
     return;
   }
 
-  char body[400];
+  char body[HTTP_TWO_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"from\":\"%s\",\"to\":\"%s\"}\n", src_norm,
                    dst_norm);
   if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
   write_response(c, 200, "OK", "application/json", body, (size_t)n);
 }
 
@@ -4308,7 +4688,10 @@ static const route_t g_routes[] = {
     {"/api/v1/runner", M_GET | M_HEAD, handle_runner_status},
     {"/api/v1/debug", M_GET | M_HEAD, handle_debug_status},
     {"/api/v1/debug/log", M_GET | M_HEAD, handle_debug_log},
+    {"/api/v1/rom4", M_GET | M_HEAD | M_PUT, handle_rom4},
+    {"/api/v1/rom4/data", M_GET | M_HEAD, handle_rom4_data},
     {"/api/v1/system/health", M_GET | M_HEAD, handle_system_health},
+    {"/api/v1/system/machine", M_GET | M_HEAD, handle_system_machine},
 #if defined(_DEBUG) && (_DEBUG != 0)
     {"/api/v1/debug/test/panic", M_POST, handle_debug_test},
     {"/api/v1/debug/test/hardfault", M_POST, handle_debug_test},
@@ -4610,6 +4993,11 @@ static void write_response_ex(http_conn_t *c, int status, const char *reason,
                               const char *content_type,
                               const char *extra_headers, const char *body,
                               size_t body_len) {
+  // Every body passed here is text built by snprintf, so it ends at its NUL
+  // even when a caller hands over snprintf's would-be length for a body that
+  // did not fit. Never read past it. A NULL body keeps its length: HEAD
+  // answers advertise a body they do not send.
+  if (body != NULL) body_len = strnlen(body, body_len);
   char *out = c->resp;
   size_t cap = sizeof(c->resp);
   int n = snprintf(out, cap,
@@ -4656,7 +5044,10 @@ static void write_error(http_conn_t *c, int status, const char *reason,
   if (n < 0) {
     n = 0;
   }
-  write_response(c, status, reason, "application/json", body, (size_t)n);
+  // Everything that answers 503 is worth retrying, and says so.
+  write_response_ex(c, status, reason, "application/json",
+                    (status == 503) ? "Retry-After: 1\r\n" : NULL, body,
+                    (size_t)n);
 }
 
 // A FatFs call failed. With the malloc panic off FatFs can
@@ -4690,6 +5081,12 @@ static void write_fs_error(http_conn_t *c, FRESULT fr, const char *message) {
   // worth retrying rather than a disk fault.
   if (fr == FR_TOO_MANY_OPEN_FILES) {
     write_error(c, 503, "Service Unavailable", "too_many_open_files", message);
+    return;
+  }
+  // The file is open, on the ST or by another request: nothing is wrong with
+  // the card, and the same request may work once it is closed.
+  if (fr == FR_LOCKED) {
+    write_error(c, 409, "Conflict", "conflict", message);
     return;
   }
   write_error(c, 500, "Internal Server Error", "disk_error", message);

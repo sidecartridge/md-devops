@@ -631,6 +631,8 @@ while (running) {
 
 After dispatching, `chandler` writes the command's random-token reply into shared memory, so the m68k side can detect that the command was acknowledged.
 
+A command identical to the last one run, token included, is not run again: `chandler` answers it with the reply it gave the first time. This is what `send_sync`'s retry after a timeout looks like, because the token comes from the seed, and the seed only moves when the RP answers. Code that builds its own frames must take its token from `RANDOM_TOKEN_SEED` the same way; with a fixed token, two identical commands in a row run once.
+
 ##### sdcard.c
 
 This module is responsible for handling the micro SD card at low level (signal level) and also file system level. It uses the `no-OS-FatFS-SD-SDIO-SPI-RPi-Pico` library to control the micro SD card and implement the functionality.
@@ -726,6 +728,7 @@ The 64 KB `ROM_IN_RAM` region is mirrored 1:1 into the Atari ST address space at
 | `$FA2810` | `0x20032810` | 240 B      | **SHARED_VARIABLES** — 60 indexed 4-byte slots |
 | `$FA2900` | `0x20032900` | 512 B      | **TRANSTABLE** — high-res mask table written by `display_setupU8g2()` |
 | `$FA2B00` | `0x20032B00` | ~46 KB     | **APP_FREE** — free arena for app-specific buffers |
+| `$FA8B00` | `0x20038B00` | 1 KB       | **rom4 area**, inside APP_FREE — the workstation writes it over HTTP, ST programs read it; found through shared variables 20–22 (`rp/src/include/rom4.h`) |
 | `$FAE0C0` | `0x2003E0C0` | 8000 B     | **FRAMEBUFFER** (320×200 monochrome)      |
 | `$FAFFFF` | `0x2003FFFF` | —          | end of region                             |
 

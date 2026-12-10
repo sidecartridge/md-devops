@@ -72,11 +72,40 @@ void emul_start();
 bool emul_isRunnerActive(void);
 
 /**
+ * @brief Whether [G] launched TSR mode, which the menu calls the GEMDRIVE
+ *        Runner (Ru[n]ner on). The Runner is active as well, but its
+ *        foreground commands are served by DEVOPS.ACC on the GEM desktop
+ *        rather than by the cartridge's poll loop. Stays set for the RP
+ *        power cycle, like emul_isRunnerActive().
+ */
+bool emul_isRunnerTsrMode(void);
+
+/**
+ * @brief Whether DEVOPS.ACC has reported in (RUNNER_CMD_DONE_ACC_HELLO)
+ *        since the ST last booted. Cleared by emul_resetRunnerSession().
+ */
+bool emul_isRunnerAccessoryAttached(void);
+void emul_recordRunnerAccessoryAttached(void);
+
+/**
  * @brief Whether a Runner command is in flight (only EXECUTE for
  *        now). Cleared by emul_recordRunnerExecuteDone when the
  *        runner_command_cb chandler hook receives RUNNER_CMD_DONE.
  */
 bool emul_isRunnerBusy(void);
+
+/**
+ * @brief An Advanced Runner command is about to replace `sentinel` in the
+ *        cartridge sentinel: keep a foreground command still waiting there.
+ */
+void emul_recordRunnerAdvSent(uint32_t sentinel);
+
+/**
+ * @brief What to put in the sentinel once an Advanced Runner command is
+ *        answered: the foreground command it replaced, if that is still the
+ *        one in flight, else 0. Forgets it either way.
+ */
+uint32_t emul_takeRunnerDisplaced(void);
 
 /**
  * @brief Most-recent Runner command the RP submitted (for
@@ -237,19 +266,33 @@ bool emul_getRunnerLastResErrno(int32_t *out);
 
 /**
  * @brief Record a MEMINFO submission (HTTP handler is about to fire
- *        RUNNER_CMD_MEMINFO and spin waiting for the m68k to reply).
- *        Sets last_command=MEMINFO, started_at_ms, busy=true, marks
- *        the snapshot stale.
+ *        RUNNER_CMD_MEMINFO or RUNNER_ADV_CMD_MEMINFO and spin waiting for
+ *        the m68k to reply). Marks the response as pending.
+ *
+ * @param foreground true for `runner meminfo`, a command like the others:
+ *        it sets last_command=MEMINFO and started_at_ms and holds the busy
+ *        lock. false for the hook's meminfo (`adv/meminfo`, the range check
+ *        of `adv/load`), which is answered alongside whatever is running and
+ *        leaves the busy lock and last_* alone.
  */
-void emul_recordRunnerMeminfoSubmit(uint32_t now_ms);
+void emul_recordRunnerMeminfoSubmit(uint32_t now_ms, bool foreground);
 
 /**
  * @brief Record a MEMINFO completion (RUNNER_CMD_DONE_MEMINFO).
- *        Stashes the snapshot, marks it fresh, clears busy,
- *        timestamps finished_at_ms.
+ *        Stashes the snapshot. If it answers the pending request, clears
+ *        the pending flag and, for a foreground one, sets finished_at_ms
+ *        and clears busy. An answer that comes after its request timed out
+ *        only updates the snapshot.
  */
 void emul_recordRunnerMeminfoDone(const runner_meminfo_t *snap,
                                   uint32_t now_ms);
+
+/**
+ * @brief Record a MEMINFO request that timed out: clears the pending flag
+ *        and, for a foreground one, the busy lock. The snapshot stays as it
+ *        was: there is no new one.
+ */
+void emul_recordRunnerMeminfoTimeout(uint32_t now_ms);
 
 /**
  * @brief Whether the last RUNNER_CMD_DONE_MEMINFO has arrived since
@@ -257,6 +300,15 @@ void emul_recordRunnerMeminfoDone(const runner_meminfo_t *snap,
  *        handler to spin until the m68k replies.
  */
 bool emul_isRunnerMeminfoReady(void);
+
+/**
+ * @brief Whether the Runner is on its way back after a reset: from
+ *        `runner reset` (or the ST's own reset) until the Runner's HELLO.
+ *        The reset command sits in the sentinel until the Runner's hook
+ *        takes it, and any other command written there before then
+ *        replaced it.
+ */
+bool emul_isRunnerRestarting(void);
 
 /**
  * @brief Read out the last MEMINFO snapshot. Returns true and copies

@@ -242,8 +242,11 @@ int settings_init(SettingsContext *ctx,
   size_t maxEntries = ctx->flashSettingsSize / sizeof(SettingsConfigEntry);
   DPRINTF("Max entries count: %zu\n", maxEntries);
 
-  if (defaultNumEntries > maxEntries) {
-    DPRINTF("Error: %u default entries do not fit in %zu slots.\n",
+  // The magic entry is added in front of the defaults below, so it needs a
+  // slot too: with exactly maxEntries defaults the last one was dropped when
+  // the count was clamped.
+  if ((size_t)defaultNumEntries + 1u > maxEntries) {
+    DPRINTF("Error: %u default entries and the magic do not fit in %zu slots.\n",
             (unsigned)defaultNumEntries, maxEntries);
     return -1;
   }
@@ -317,6 +320,16 @@ int settings_deinit(SettingsContext *ctx) {
 int __not_in_flash_func(settings_save)(SettingsContext *ctx,
                                        bool disable_interrupts) {
   if (!ctx) return -1;
+
+  // Nothing to write means settings_init did not finish: an allocation failed
+  // or the flash parameters were refused. Saving then erased the sector and
+  // wrote nothing back, and with the offset never set, the sector erased was
+  // the one at the start of flash. A first boot with nothing stored is not
+  // this: the defaults are loaded before the flash is read.
+  if (ctx->configData.entries == NULL || ctx->configData.count == 0) {
+    DPRINTF("Error: no settings to save; settings_init did not finish.\n");
+    return -1;
+  }
 
   // Check if we don't exceed the reserved space
   size_t totalUsed = ctx->configData.count * sizeof(SettingsConfigEntry);

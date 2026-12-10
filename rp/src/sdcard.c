@@ -120,7 +120,12 @@ sdcard_status_t sdcard_initFilesystem(FATFS *fsPtr, const char *folderName) {
   // booted with no card has to keep retrying too, and that is the case where
   // the retry matters most.
   bootFsPtr = fsPtr;
-  snprintf(bootFolder, sizeof(bootFolder), "%s", folderName);
+  // A remount passes bootFolder itself, and snprintf from a buffer into the
+  // same buffer is undefined: newlib leaves the name as it is, glibc empties
+  // it, and with no folder name the remount is never tried again.
+  if (folderName != bootFolder) {
+    snprintf(bootFolder, sizeof(bootFolder), "%s", folderName);
+  }
 
   // Check the status of the sd card
   sdcard_status_t sdcardOk = sdcardInit();
@@ -240,9 +245,17 @@ uint32_t sdcard_getRemountRecoveries(void) { return remountRecoveries; }
 // The only honest question is a real one: read a sector off the card. Sector 0
 // is always there, the read bypasses FatFs's cache, and a card that has been
 // pulled cannot answer it.
+//
+// One failed read is not enough: a single glitch on the bus remounted the
+// card, which invalidated every file and folder GEMDRIVE and the HTTP server
+// had open, under a program that had done nothing wrong. The card is gone
+// after SDCARD_PRESENCE_FAILURES failed reads in a row, one poll apart; a
+// pulled card is still noticed within a few seconds.
 static absolute_time_t nextPresenceCheckAt;
 static bool presenceCheckStarted = false;
 static uint8_t presenceBuf[512];
+static uint8_t presenceFailures = 0;
+#define SDCARD_PRESENCE_FAILURES 2u
 
 static void sdcard_pollPresence(void) {
   absolute_time_t now = get_absolute_time();
@@ -258,9 +271,16 @@ static void sdcard_pollPresence(void) {
 
   DRESULT dres = disk_read(0, presenceBuf, 0, 1);
   if (dres == RES_OK) {
+    presenceFailures = 0;
     return;
   }
-  DPRINTF("SD card: sector read failed (%d) -- card gone\n", (int)dres);
+  if (++presenceFailures < SDCARD_PRESENCE_FAILURES) {
+    DPRINTF("SD card: sector read failed (%d), checking again\n", (int)dres);
+    return;
+  }
+  DPRINTF("SD card: sector read failed (%d) %u times -- card gone\n",
+          (int)dres, (unsigned)presenceFailures);
+  presenceFailures = 0;
   sdMounted = false;
   mountedFsPtr = NULL;
   remountScheduled = true;
@@ -271,10 +291,26 @@ void sdcard_noteResult(FRESULT fres) {
   if (!sdMounted) {
     return;
   }
+  // A disk error from one operation may be a glitch, like one failed presence
+  // read, so the card is asked itself, here and now: it is gone when that
+  // read fails as well, two in a row. Asked at the next poll instead, a
+  // pulled card stayed "mounted" for seconds, and the requests in between
+  // answered a disk error where they should say there is no card.
+  if (fres == FR_DISK_ERR) {
+    // The operation that failed may have used up seconds of timeouts, and
+    // this read can take as long again on a card that is gone. The phase
+    // stays the caller's (GEMDRIVE or an HTTP request), which is where a
+    // hang here would be.
+    health_feed();
+    if (disk_read(0, presenceBuf, 0, 1) == RES_OK) {
+      presenceFailures = 0;
+      return;
+    }
+  }
   // Only the results that mean "the medium is not answering". A missing file or
   // a full lock table says nothing about the card.
-  if (fres == FR_DISK_ERR || fres == FR_NOT_READY || fres == FR_INVALID_DRIVE ||
-      fres == FR_NO_FILESYSTEM) {
+  if (fres == FR_DISK_ERR || fres == FR_NOT_READY ||
+      fres == FR_INVALID_DRIVE || fres == FR_NO_FILESYSTEM) {
     DPRINTF("SD card: marking unmounted after FatFs error %d\n", (int)fres);
     sdMounted = false;
     mountedFsPtr = NULL;

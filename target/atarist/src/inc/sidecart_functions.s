@@ -4,9 +4,13 @@
 _p_cookies                              equ $5a0    ; pointer to the system Cookie-Jar
 
 COOKIE_JAR_MEGASTE                      equ $00010010 ; Mega STE computer
+COOKIE_JAR_TT                           equ $00020000 ; TT; the Falcon is $00030000: both a 68030
+MEGASTE_SPEED_CACHE_REG                 equ $FFFF8E21 ; Mega STE: bit 0 the cache, bit 1 16 MHz
 SHARED_VARIABLE_SHARED_FUNCTIONS_SIZE   equ 16      ; Size of the shared variables for the shared functions
 SHARED_VARIABLE_HARDWARE_TYPE           equ 0       ; Hardware type of the Atari ST computer
-SHARED_VARIABLE_SVERSION                equ 1       ; TOS version from Sversion
+HARDWARE_TYPE_ADDR                      equ (RANDOM_TOKEN_SEED_ADDR + 8 + (SHARED_VARIABLE_HARDWARE_TYPE * 4))
+                                                    ; HELLO's machine: shared variable 0, after the
+                                                    ; token, the seed and a reserved long
 
 COMMAND_SYNC_CODE_SIZE                  equ (4 + _end_sync_code_in_stack - _start_sync_code_in_stack)
 COMMAND_SYNC_WRITE_CODE_SIZE            equ (4 + _end_sync_write_code_in_stack - _start_sync_write_code_in_stack)
@@ -17,73 +21,30 @@ COMMAND_SYNC_USE_DSKBUF                 equ 0       ; Use different disk buffers
                                                     ; 0: Use the ROM address to store the code. Safe
 
 
-; Detect the hardware of the computer we are running on
-; This code checks for the cookie-jar and reads the _MCH cookie to determine the hardware
-; If the cookie-jar is not present, we assume it's an old machine before 1.06
-; It writes the value in the shared variable SHARED_VARIABLE_HARDWARE_TYPE
-;
-; Inputs:
-;   None
-;
-; Outputs:
-;   d0.l contains the hardware type as stored in the shared variable SHARED_VARIABLE_HARDWARE_TYPE
-detect_hw:
-	move.l _p_cookies.w,d0      ; Check the cookie-jar to know what type of machine we are running on
-	beq _old_hardware           ; No cookie-jar, so it's a TOS <= 1.04
-	movea.l d0,a0               ; Get the address of the cookie-jar
-_loop_cookie:
-	move.l (a0)+,d0             ; The cookie jar value is zero, so old hardware again
-	beq _old_hardware
-	cmp.l #'_MCH',d0            ; Is it the _MCH cookie?
-	beq.s _found_cookie         ; Yes, so we found the machine type
-	addq.w #4,a0                ; No, so skip the cookie name
-	bra.s _loop_cookie          ; And try the next cookie
-_found_cookie:
-	move.l	(a0)+,d4            ; Get the cookie value
-	bra.s	_save_hw
-_old_hardware:
-    clr.l d4                    ; 0x0000	0x0000	Atari ST (260 ST,520 ST,1040 ST,Mega ST,...)
-_save_hw:
-    move.l d4, -(sp)            ; Save the hardware type    
-    move.l #SHARED_VARIABLE_HARDWARE_TYPE, d3   ; D3 Variable index
-                                                ; D4 Variable value
-    send_sync CMD_SET_SHARED_VAR, 8
-    tst.w d0
-    bne.s _detect_hw_timeout
-    move.l (sp)+, d0            ; Restore the hardware type in d0.l as result
-    rts
-_detect_hw_timeout
-    move.l (sp)+, d4            ; Restore the hardware type in d4.l to retry
-    bra.s _save_hw
-
-; Get the TOS version
-; This code reads the TOS version from the ROM and writes it in the shared variable SHARED_VARIABLE_SVERSION
-;
-; Inputs:
-;   None
-; Outputs:
-;   None
-get_tos_version:
-    gemdos Sversion, 2
-    and.l #$FFFF,d0
-    cmp.w #$FC, $4.w            ; Check if the TOS version is a 192Kb or 256Kb
-    bne.s .get_tos_version_is_256k
-.get_tos_version_is_192k:
-    move.w $FC0002, d1          ; Read the TOS version from the ROM
-    bra.s .exit_get_tos_version
-.get_tos_version_is_256k:
-    move.w $E00002, d1          ; Read the TOS version from the ROM
-
-.exit_get_tos_version:
-    and.l #$FFFF,d1             ; Mask the upper word
-    swap d1
-    or.l d1, d0                 ; Set the TOS version in the upper word of d0
-    move.l #SHARED_VARIABLE_SVERSION, d3    ; Variable index
-    move.l d0, d4                           ; Variable value
-    send_sync CMD_SET_SHARED_VAR, 8
-    tst.w d0                    ; d0 holds error code: 0 = success, nonzero = failure
-    ; Do not retry indefinitely here; rely on send_sync's internal retry logic.
-    ; If the command failed, return with the error code in d0 instead of hard-locking boot.
+; A TT's or a Falcon's 68030 runs the wait loop from its instruction cache,
+; which does not see the copy a sender has just made: it may still hold the
+; loop another module left at the same place, with that module's timeout. A
+; command then gave up early and was sent again - on the Falcon every other
+; GEMDRIVE Fopen and Fcreate reached the RP twice. Clear it, as TOS's own
+; clrcache does.
+; GEMDRIVE calls it after a read into memory too, where code may have just
+; arrived, as TOS's floppy driver clears its caches after every Rwabs read. The
+; machine is the one HELLO published (the _MCH cookie); before that, and on
+; every other machine, nothing is done. A 68000 has no CACR, and is told by
+; _longframe before any variable is read: in md-drives-emulator the setup menu
+; read the machine from the wrong place, and a Mega STE ran movec and showed
+; four bombs. Keeps every register.
+clear_icache_after_copy:
+    tst.w $59e.w                        ; _longframe: 0 on a 68000
+    beq.s .clear_icache_done
+    cmp.l #COOKIE_JAR_TT, HARDWARE_TYPE_ADDR
+    bcs.s .clear_icache_done
+    move.l d7, -(sp)
+    dc.w $4e7a, $7002                   ; movec cacr, d7
+    or.w #$0008, d7                     ; CI: clear the instruction cache
+    dc.w $4e7b, $7002                   ; movec d7, cacr
+    move.l (sp)+, d7
+.clear_icache_done:
     rts
 
 ; Send an sync command to the Sidecart
@@ -119,6 +80,7 @@ send_sync_command_to_sidecart:
 _copy_sync_code:
         move.w (a1)+, (a2)+
         dbf d7, _copy_sync_code
+        bsr clear_icache_after_copy
     endif
 
     ; The sync command synchronize with a random token
@@ -281,6 +243,7 @@ send_sync_write_command_to_sidecart:
 _copy_sync_code_write:
         move.w (a1)+, (a2)+
         dbf d7, _copy_sync_code_write
+        bsr clear_icache_after_copy
     endif
 
 ; Adjust the payload size to include the buffer

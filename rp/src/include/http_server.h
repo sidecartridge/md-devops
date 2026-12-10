@@ -42,4 +42,11 @@ void http_server_init(void);
  */
 void http_server_deinit(void);
 
+/**
+ * @brief Push new debug bytes to the `debug tail` clients. Called from the
+ *        main loop; returns at once unless 50 ms have passed since the last
+ *        push, so it costs nothing in between.
+ */
+void http_server_driveStreams(void);
+
 #endif  // HTTP_SERVER_H

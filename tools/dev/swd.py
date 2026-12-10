@@ -743,6 +743,13 @@ def cmd_postmortem(args: argparse.Namespace) -> int:
     return cmd_resume(args)
 
 
+def cmd_reset(args: argparse.Namespace) -> int:
+    """Restart the RP from its flash, as its RUN pin would."""
+    openocd("reset run")
+    print("reset")
+    return 0
+
+
 def cmd_program(args: argparse.Namespace) -> int:
     openocd(f"program {args.elf} verify reset")
     print(f"flashed {args.elf}")
@@ -776,6 +783,9 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("program", help="flash the ELF and reset")
     g.add_argument("elf")
     g.set_defaults(func=cmd_program)
+
+    rt = sub.add_parser("reset", help="restart the RP from its flash")
+    rt.set_defaults(func=cmd_reset)
 
     rs = sub.add_parser("resume", help="release both cores from a debug halt")
     rs.set_defaults(func=cmd_resume)

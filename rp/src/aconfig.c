@@ -3,6 +3,7 @@
 static SettingsConfigEntry defaultEntries[] = {
     {ACONFIG_PARAM_FOLDER, SETTINGS_TYPE_STRING, "/devops"},
     {ACONFIG_PARAM_MODE, SETTINGS_TYPE_INT, "255"},  // 255: Menu mode
+    {ACONFIG_PARAM_BOOT_MODE, SETTINGS_TYPE_STRING, "U"},
     // GEMDRIVE — RELOC_ADDR / DEVOPS_MEMTOP "0" = auto
     // (screen_base - 16 KB, computed from the screen_base the m68k
     // publishes at boot). DEVOPS_MEMTOP is a microfirmware-global
@@ -13,6 +14,7 @@ static SettingsConfigEntry defaultEntries[] = {
     {ACONFIG_PARAM_GEMDRIVE_DRIVE, SETTINGS_TYPE_STRING, "C"},
     {ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR, SETTINGS_TYPE_INT, "0"},
     {ACONFIG_PARAM_DEVOPS_MEMTOP, SETTINGS_TYPE_INT, "0"},
+    {ACONFIG_PARAM_GEMDRIVE_RUNNER, SETTINGS_TYPE_BOOL, "true"},
     // Advanced Runner — default "vbl" ($70 hardware VBL exception
     // vector). The full feature set (adv jump / adv load) only
     // works on this vector because we need a stable trap-frame
@@ -99,7 +101,7 @@ int aconfig_init(const char *currentAppId) {
   //      next 2 bytes  => sector index
   //    Stop on zero-filled UUID or invalid data or out-of-bounds.
   uint8_t *ptr = lookupStart;
-  uint32_t flashAddress = 0;  // Will remain 0 if we don't find a match
+  uintptr_t flashAddress = 0;  // Will remain 0 if we don't find a match
 
   while ((size_t)(ptr - lookupStart) + ACONFIG_LOOKUP_ENTRY_SIZE <= lookupLen) {
     DPRINTF("Lookup entry at %X is %s\n", ptr, (const char *)ptr);
@@ -123,9 +125,22 @@ int aconfig_init(const char *currentAppId) {
           (uint16_t)(ptr[UUID_SIZE]) |
           ((uint16_t)(ptr[UUID_SIZE + 1]) << LEFT_SHIFT_EIGHT_BITS);
 
+      // The lookup is the Booster's, but a sector past the config area
+      // (30 sectors; index 30 is the lookup sector itself) would have this
+      // app erase and rewrite flash it does not own on its next save.
+      // Treated as no entry: the Booster takes over.
+      size_t configLen = (size_t)((uintptr_t)&_global_lookup_flash_start -
+                                  (uintptr_t)&_config_flash_start);
+      if ((size_t)sector * FLASH_SECTOR_SIZE + ACONFIG_BUFFER_SIZE >
+          configLen) {
+        DPRINTF("Configuration sector %u is outside the config area\n",
+                sector);
+        break;
+      }
+
       // Convert sector number to actual flash address
       flashAddress =
-          (uint32_t)&_config_flash_start + (sector * FLASH_SECTOR_SIZE);
+          (uintptr_t)&_config_flash_start + (sector * FLASH_SECTOR_SIZE);
       DPRINTF("Configuration flash address found sector:%u addr: 0x%X\n",
               sector, flashAddress);
       break;

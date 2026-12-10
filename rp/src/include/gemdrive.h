@@ -16,6 +16,9 @@
 // CMD_GEMDRIVE_HELLO is new in this app. $50 is unused in the
 // source's allocation table.
 #define GEMDRIVE_CMD_HELLO (0x50 + GEMDRIVE_APP)
+// Right after HELLO: d3 = os_version << 16 | os_conf, d4 = os_date, from the
+// OS header of the TOS that booted.
+#define GEMDRIVE_CMD_TOS (0x51 + GEMDRIVE_APP)
 
 // Diagnostic: m68k sends what it observes at $436 immediately after
 // patching _memtop. The RP logs it so we can confirm the write landed
@@ -44,7 +47,9 @@
 #define GEMDRIVE_CMD_FSEEK_CALL (0x42 + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FATTRIB_CALL (0x43 + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_DGETPATH_CALL (0x47 + GEMDRIVE_APP)
+#define GEMDRIVE_CMD_FFORCE_CALL (0x46 + GEMDRIVE_APP)  // Fforce of a standard handle
 #define GEMDRIVE_CMD_PEXEC_CALL (0x4B + GEMDRIVE_APP)
+#define GEMDRIVE_CMD_PTERM_CALL (0x4C + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FSETDTA_CALL (0x1A + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FSFIRST_CALL (0x4E + GEMDRIVE_APP)
 #define GEMDRIVE_CMD_FSNEXT_CALL (0x4F + GEMDRIVE_APP)
@@ -88,6 +93,14 @@
 #define GEMDRIVE_DTA_F_FOUND_OFFSET 0x10A4     // 4 bytes (0 = found)
 #define GEMDRIVE_DTA_TRANSFER_OFFSET 0x10A8    // 44 bytes (DTA_SIZE)
 #define GEMDRIVE_DTA_TRANSFER_SIZE 44
+// Written into the DTA GEMDRIVE fills, at offset 2 (inside the area TOS uses
+// for the search pattern, where no file name can produce these bytes). It is
+// what tells an Fsnext apart from a TOS search: TOS keeps "directory position |
+// drive" at offset 12, which a TOS search on a drive with our number, at
+// position 0, would leave looking exactly like the drive number GEMDRIVE used
+// to write there.
+#define GEMDRIVE_DTA_MAGIC 0xAA555344u
+#define GEMDRIVE_DTA_MAGIC_OFFSET 2
 
 // Write-side state. All status words are signed GEMDOS error codes
 // (0 = ok, negative = error). FCREATE_HANDLE returns a new file handle
@@ -130,13 +143,21 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 #define GEMDRIVE_DTA_EXIST_OFFSET 0x152C        // 4 bytes
 #define GEMDRIVE_DTA_RELEASE_OFFSET 0x1530      // 4 bytes
 #define GEMDRIVE_EXEC_PD_OFFSET 0x1534          // 256 bytes (basepage)
+// The three Fdatime fields lie inside EXEC_PD ($1620-$162B of $1534-$1633),
+// on the basepage's command line ($EC-$F7). Harmless: the m68k reads only the
+// basepage's first 32 bytes back from here (the TPA, text, data and BSS
+// fields), which Fdatime never reaches. Moving them would change a layout
+// gemdrive.s mirrors, for nothing.
 #define GEMDRIVE_FDATETIME_DATE_OFFSET 0x1620   // 4 bytes (DOS date)
 #define GEMDRIVE_FDATETIME_TIME_OFFSET 0x1624   // 4 bytes (DOS time)
 #define GEMDRIVE_FDATETIME_STATUS_OFFSET 0x1628 // 4 bytes
-
-// Shared variable for the PE_GO restoration trampoline (TOS 1.00/1.02
-// hack — see source's gemdrive.s for the rationale).
-#define GEMDRIVE_SVAR_PEXEC_RESTORE 16
+#define GEMDRIVE_FFORCE_STATUS_OFFSET 0x1634    // 4 bytes, after EXEC_PD
+// Standard handles (0-5) forced onto GEMDRIVE files with Fforce: per standard
+// handle, the GEMDRIVE handle (0 = not forced) and the basepage of the process
+// that forced it. The ST reads it to route Fread/Fwrite/Fseek on a standard
+// handle without asking the RP.
+#define GEMDRIVE_FORCED_OFFSET 0x1638           // 6 x 8 bytes
+#define GEMDRIVE_FORCED_COUNT 6
 
 // File-handle window. Anything ≥ FIRST_FD belongs to GEMDRIVE; below
 // passes through to the original GEMDOS handler. Published in shared
@@ -157,10 +178,13 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 // 16 KB total the layout is:
 //
 //   screen_base − 16 KB ($4000)  GEMDRIVE_BLOB  (5 KB)
-//   screen_base − 11 KB ($2C00)  end of GEMDRIVE_BLOB
-//   screen_base − 10 KB ($2800)  RUNNER_BLOB    (3 KB) — $400 slack above
-//   screen_base −  7 KB ($1C00)  end of RUNNER_BLOB
-//   screen_base −  7 KB .. screen_base — 7 KB safety buffer to framebuffer
+//   screen_base − 11 KB ($2C00)  end of GEMDRIVE_BLOB; $400 gap, whose last
+//                                word is the Runner's hold byte (runner.s)
+//   screen_base − 10 KB ($2800)  RUNNER_BLOB    (3 KB)
+//   screen_base −  7 KB ($1C00)  end of RUNNER_BLOB; the [U] Runner's own
+//                                stack, growing down from screen_base − 4 KB
+//   screen_base −  4 KB ($1000) .. screen_base — GEMDRIVE's own stack,
+//                                growing down from screen_base (gemdrive.s)
 //
 // User-facing label in the setup menu is "auto (screen-16KB)".
 #define GEMDRIVE_DEFAULT_OFFSET_BYTES 0x4000
@@ -172,6 +196,14 @@ void gemdrive_init(void);
 
 // chandler callback. Public so emul.c can register it via chandler_addCB.
 void gemdrive_command_cb(TransmissionProtocol *protocol, uint16_t *payload);
+
+// Publish the settings the m68k reads when the user picks a mode: the
+// reloc and memtop it installs GEMDRIVE at, the Advanced Runner hook
+// vector and the drive. HELLO publishes them before the menu paints, so
+// a menu command that changes one must call this too, or [G] and [U]
+// use the value from boot. Does nothing until HELLO has landed, or
+// while GEMDRIVE is disabled.
+void gemdrive_publishSettings(void);
 
 // Read the cached phystop value from the most recent GEMDRIVE_CMD_HELLO.
 // Returns false if no HELLO has landed yet (handshake hasn't completed —
@@ -189,5 +221,22 @@ bool gemdrive_getPhystop(uint32_t *out_phystop, bool *out_mismatch);
 // recent CMD_GEMDRIVE_HELLO. Same as XBIOS Logbase / _v_bas_ad ($44E)
 // at HELLO time. Returns false if no HELLO has landed yet.
 bool gemdrive_getScreenmem(uint32_t *out_screenmem);
+
+// What the ST told the cartridge about itself since the RP booted.
+typedef struct {
+  bool checkedIn;        // HELLO landed: everything below but the TOS fields
+  uint32_t machine;      // the _MCH cookie; 0 also without a cookie jar
+  uint32_t phystop;      // _phystop ($42E)
+  uint32_t totalRamKb;   // from the MMU's bank configuration; 0 = unknown
+  bool phystopMismatch;  // phystop disagrees with the MMU
+  uint32_t screenBase;   // XBIOS Logbase
+  bool tosKnown;         // GEMDRIVE_CMD_TOS landed after that HELLO
+  uint16_t tosVersion;   // os_version, e.g. 0x0104
+  uint16_t tosConf;      // os_conf: country * 2 + PAL (bit 0)
+  uint32_t tosDate;      // os_date, BCD 0xMMDDYYYY
+} gemdrive_machine_t;
+
+// Fills *out (always) and returns out->checkedIn.
+bool gemdrive_getMachine(gemdrive_machine_t *out);
 
 #endif  // GEMDRIVE_H
