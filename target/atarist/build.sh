@@ -27,8 +27,39 @@ target_firmware="target_firmware.h"
 # (CI, sub-shells, build wrappers). Without it stcmd's `-it` flag aborts
 # with "the input device is not a TTY" and the build silently keeps
 # whatever BOOT.BIN was previously generated.
+# The cartridge header carries a GEMDOS date and time. The Makefile takes them
+# from the clock, so two builds of one commit differed in those four bytes and
+# in everything derived from them (target_firmware.h, the UF2, its MD5). With
+# RELEASE_DATE set ("YYYY-MM-DD", optionally " HH:MM:SS", as rp/build.sh
+# takes it) they come from it instead, passed on make's command line, which
+# overrides the Makefile's own.
+date_args=()
+if [ -n "${RELEASE_DATE:-}" ]; then
+    if ! stamp=$(python3 - "$RELEASE_DATE" <<'PY'
+import sys, datetime
+text = sys.argv[1].strip()
+for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y%m%d"):
+    try:
+        t = datetime.datetime.strptime(text, fmt)
+        break
+    except ValueError:
+        pass
+else:
+    sys.exit("RELEASE_DATE %r is not YYYY-MM-DD [HH:MM:SS]" % text)
+print((t.year - 1980) << 9 | t.month << 5 | t.day,
+      t.hour << 11 | t.minute << 5 | t.second // 2)
+PY
+    ); then
+        echo "ERROR: RELEASE_DATE=\"$RELEASE_DATE\" is not YYYY-MM-DD [HH:MM:SS]"
+        exit 1
+    fi
+    read -r gemdos_date gemdos_time <<<"$stamp"
+    date_args=("GEMDOS_DATE_FORMATTED=$gemdos_date" "GEMDOS_TIME_FORMATTED=$gemdos_time")
+    echo "Cartridge date from RELEASE_DATE: $RELEASE_DATE"
+fi
+
 make_status=0
-STCMD_NO_TTY=1 ST_WORKING_FOLDER=$working_folder stcmd make $build_type || make_status=$?
+STCMD_NO_TTY=1 ST_WORKING_FOLDER=$working_folder stcmd make $build_type "${date_args[@]}" || make_status=$?
 if [ "$make_status" -ne 0 ]; then
     echo "ERROR: m68k make failed (status $make_status)"
     exit $make_status
