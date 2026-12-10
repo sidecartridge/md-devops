@@ -202,7 +202,8 @@ thing it asks is "RESET THE ST NOW", after a flash and between the modes; it doe
 key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
 probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
 check's report. Needs a `debug` build (the probe's key and countdown commands use its mailbox)
-and the test programs built. This app's own, like `device_check.py`.
+and the test programs built. This app's own, like `device_check.py`. Don't run `check.sh` at the same time:
+it rebuilds the test programs, and a program deleted under the gate fails its step.
 
 ## The firmware in Hatari: `emu_check.py`, `mdfw.sh`
 
