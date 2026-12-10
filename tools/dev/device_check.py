@@ -262,7 +262,9 @@ class Check:
     def run_one(self, prog: Path, expect: int, rnd: int, health_before: dict):
         name = f"run {prog.name}" + (f" #{rnd}" if self.args.rounds > 1 else "")
         stop, thread, calls = self.during()
-        result = st_programs.run_program(self.api, prog.name, self.args.run_timeout)
+        uart = next((cap for cap in self.serial if cap.name == "uart console"), None)
+        result = st_programs.run_program(self.api, prog.name, self.args.run_timeout,
+                                         trace=uart.text if uart else (lambda: ""))
         if stop:
             stop.set()
             thread.join(timeout=70)

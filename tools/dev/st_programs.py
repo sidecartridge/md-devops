@@ -167,13 +167,22 @@ def log_report(text: str) -> tuple[int | None, list[str]]:
     return failed, fails
 
 
+EXECUTE_DONE = re.compile(r"Runner: EXECUTE done, exit_code=(-?\d+)")
+
+
 def run_program(api: Api, name: str, timeout: float,
-                abort=lambda: None) -> dict:
+                abort=lambda: None, trace=lambda: "") -> dict:
     """Run /NAME through the Runner and wait for it to end.
 
-    Returns {"ok": started and ended, "exit_code", "seconds", "detail"}.
-    `abort()` returning a text stops the wait early with that as the reason
-    (emu_check uses it for a halted ST)."""
+    Returns {"ok": started and ended with a known exit code, "exit_code",
+    "seconds", "detail"}. `abort()` returning a text stops the wait early with
+    that as the reason (emu_check uses it for a halted ST).
+
+    The exit code comes from the Runner's status. A foreground Runner command
+    sent after the program ended (`--during "runner meminfo"`) replaces it
+    there; the program's end then shows as a later command in the status, and
+    the exit code is taken from the firmware's own trace, `trace()` (the UART
+    console of a debug build): the first "EXECUTE done" after the run."""
     before = api.get("/api/v1/runner")
     if not before.get("active"):
         return {"ok": False, "exit_code": None, "seconds": 0,
@@ -181,11 +190,13 @@ def run_program(api: Api, name: str, timeout: float,
     if before.get("tsr") and not before.get("accessory"):
         return {"ok": False, "exit_code": None, "seconds": 0,
                 "detail": "[G]: DEVOPS.ACC has not reported in yet"}
+    traced_before = len(EXECUTE_DONE.findall(trace()))
     started = time.time()
     status, reply = api.json("POST", "/api/v1/runner/run", {"path": "/" + name})
     if status != 202:
         return {"ok": False, "exit_code": None, "seconds": 0,
                 "detail": f"run answered {status}: {reply.get('code', reply)}"}
+    run_started_ms = None  # last_started_at_ms of this run, once seen
     end = started + timeout
     while time.time() < end:
         reason = abort()
@@ -197,12 +208,26 @@ def run_program(api: Api, name: str, timeout: float,
         except (OSError, RuntimeError):
             time.sleep(1)  # a 503 while the Runner restarts, or a dropped link
             continue
-        if (not st.get("busy") and st.get("last_command") == "EXECUTE"
-                and st.get("last_started_at_ms") != before.get("last_started_at_ms")
-                and st.get("last_finished_at_ms")):
-            return {"ok": True, "exit_code": st.get("last_exit_code"),
-                    "seconds": round(time.time() - started, 1),
-                    "detail": f"{st.get('last_path')} exit={st.get('last_exit_code')}"}
+        seconds = round(time.time() - started, 1)
+        is_ours = (st.get("last_command") == "EXECUTE"
+                   and st.get("last_started_at_ms") != before.get("last_started_at_ms"))
+        if is_ours:
+            run_started_ms = st.get("last_started_at_ms")
+            if not st.get("busy") and st.get("last_finished_at_ms"):
+                return {"ok": True, "exit_code": st.get("last_exit_code"), "seconds": seconds,
+                        "detail": f"{st.get('last_path')} exit={st.get('last_exit_code')}"}
+        elif (run_started_ms is not None and st.get("last_command") != "EXECUTE"
+              and (st.get("last_started_at_ms") or 0) > run_started_ms):
+            # Ended, and another command has run since: its exit code is in
+            # the trace, or nowhere.
+            codes = EXECUTE_DONE.findall(trace())[traced_before:]
+            if codes:
+                return {"ok": True, "exit_code": int(codes[0]), "seconds": seconds,
+                        "detail": f"exit={codes[0]} (from the firmware's trace: a later "
+                                  f"{st.get('last_command')} replaced it in the status)"}
+            return {"ok": False, "exit_code": None, "seconds": seconds,
+                    "detail": f"it ended, but a later {st.get('last_command')} replaced its exit "
+                              "code in the status, and there is no firmware trace to read it from"}
         time.sleep(0.5)
     return {"ok": False, "exit_code": None, "seconds": round(time.time() - started, 1),
             "detail": f"not finished after {timeout:.0f} s (the ST may have crashed)"}
@@ -262,14 +287,20 @@ class SerialCapture:
         finally:
             os.close(fd)
 
+    def text(self) -> str:
+        """What the port has said so far in this run."""
+        if self.held_from is not None:
+            with open(self.held_log, "rb") as src:
+                src.seek(self.held_from)
+                return src.read().decode("utf-8", errors="replace")
+        return self.path.read_text(errors="replace") if self.path.exists() else ""
+
     def stop(self):
         self.stop_flag.set()
         if self.thread:
             self.thread.join(timeout=5)
         if self.held_from is not None:
-            with open(self.held_log, "rb") as src:
-                src.seek(self.held_from)
-                self.path.write_bytes(src.read())
+            self.path.write_text(self.text())
 
     def summary(self) -> dict:
         size = self.path.stat().st_size if self.path.exists() else 0
