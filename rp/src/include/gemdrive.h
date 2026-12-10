@@ -16,6 +16,9 @@
 // CMD_GEMDRIVE_HELLO is new in this app. $50 is unused in the
 // source's allocation table.
 #define GEMDRIVE_CMD_HELLO (0x50 + GEMDRIVE_APP)
+// Right after HELLO: d3 = os_version << 16 | os_conf, d4 = os_date, from the
+// OS header of the TOS that booted.
+#define GEMDRIVE_CMD_TOS (0x51 + GEMDRIVE_APP)
 
 // Diagnostic: m68k sends what it observes at $436 immediately after
 // patching _memtop. The RP logs it so we can confirm the write landed
@@ -218,5 +221,22 @@ bool gemdrive_getPhystop(uint32_t *out_phystop, bool *out_mismatch);
 // recent CMD_GEMDRIVE_HELLO. Same as XBIOS Logbase / _v_bas_ad ($44E)
 // at HELLO time. Returns false if no HELLO has landed yet.
 bool gemdrive_getScreenmem(uint32_t *out_screenmem);
+
+// What the ST told the cartridge about itself since the RP booted.
+typedef struct {
+  bool checkedIn;        // HELLO landed: everything below but the TOS fields
+  uint32_t machine;      // the _MCH cookie; 0 also without a cookie jar
+  uint32_t phystop;      // _phystop ($42E)
+  uint32_t totalRamKb;   // from the MMU's bank configuration; 0 = unknown
+  bool phystopMismatch;  // phystop disagrees with the MMU
+  uint32_t screenBase;   // XBIOS Logbase
+  bool tosKnown;         // GEMDRIVE_CMD_TOS landed after that HELLO
+  uint16_t tosVersion;   // os_version, e.g. 0x0104
+  uint16_t tosConf;      // os_conf: country * 2 + PAL (bit 0)
+  uint32_t tosDate;      // os_date, BCD 0xMMDDYYYY
+} gemdrive_machine_t;
+
+// Fills *out (always) and returns out->checkedIn.
+bool gemdrive_getMachine(gemdrive_machine_t *out);
 
 #endif  // GEMDRIVE_H

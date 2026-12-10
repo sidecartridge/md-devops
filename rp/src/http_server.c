@@ -17,6 +17,7 @@
 #include "emul.h"
 #include "ff.h"
 #include "gconfig.h"
+#include "gemdrive.h"
 #include "health.h"
 #include "memfunc.h"
 #include "network.h"
@@ -3150,6 +3151,74 @@ static bool body_appendf(char *body, size_t cap, size_t *len,
 // and DEVOPS_LWIP_STATS, also lwIP's pool counters as [used, max, err].
 // See docs/api.md for the field reference. Not time-critical, so it stays
 // in flash, unlike the rest of this file.
+// The machine's family from its _MCH cookie. TOS 1.00 to 1.04 have no
+// cookie jar, and an ST, a Mega ST or an STE on TOS 1.06 publish nothing
+// more than 0: "st" says ST-class, not which one.
+static const char *machine_name(uint32_t mch) {
+  switch (mch) {
+    case 0x00000000u:
+      return "st";
+    case 0x00010000u:
+      return "ste";
+    case 0x00010010u:
+      return "megaste";
+    case 0x00020000u:
+      return "tt";
+    case 0x00030000u:
+      return "falcon";
+    default:
+      return NULL;
+  }
+}
+
+// GET /api/v1/system/machine: what the ST told the cartridge about itself
+// at its last boot. Until it has, since the RP started, every field but
+// checked_in is null.
+static void handle_system_machine(http_conn_t *c) {
+  gemdrive_machine_t m;
+  gemdrive_getMachine(&m);
+  static char body[512];
+  size_t len = 0;
+  bool fits;
+  if (!m.checkedIn) {
+    fits = body_appendf(body, sizeof(body), &len,
+                        "{\"ok\":true,\"checked_in\":false,\"mch\":null,"
+                        "\"machine\":null,\"tos\":null,\"phystop\":null,"
+                        "\"ram_kb\":null,\"phystop_mismatch\":null,"
+                        "\"screen_base\":null}\n");
+  } else {
+    const char *name = machine_name(m.machine);
+    char nameJson[16] = "null";
+    if (name != NULL) snprintf(nameJson, sizeof(nameJson), "\"%s\"", name);
+    char ramJson[12] = "null";
+    if (m.totalRamKb != 0) snprintf(ramJson, sizeof(ramJson), "%lu", (unsigned long)m.totalRamKb);
+    char tos[160] = "null";
+    if (m.tosKnown) {
+      // os_version and os_date are BCD: $0104 is 1.04, $04061989 is 1989-04-06.
+      snprintf(tos, sizeof(tos),
+               "{\"version\":\"%X.%02X\",\"date\":\"%04lX-%02lX-%02lX\","
+               "\"country\":%u,\"pal\":%s}",
+               (unsigned)(m.tosVersion >> 8), (unsigned)(m.tosVersion & 0xFFu),
+               (unsigned long)(m.tosDate & 0xFFFFu), (unsigned long)(m.tosDate >> 24),
+               (unsigned long)((m.tosDate >> 16) & 0xFFu), (unsigned)(m.tosConf >> 1),
+               (m.tosConf & 1u) ? "true" : "false");
+    }
+    fits = body_appendf(body, sizeof(body), &len,
+                        "{\"ok\":true,\"checked_in\":true,\"mch\":\"0x%08lx\","
+                        "\"machine\":%s,\"tos\":%s,\"phystop\":%lu,\"ram_kb\":%s,"
+                        "\"phystop_mismatch\":%s,\"screen_base\":%lu}\n",
+                        (unsigned long)m.machine, nameJson, tos, (unsigned long)m.phystop,
+                        ramJson, m.phystopMismatch ? "true" : "false",
+                        (unsigned long)m.screenBase);
+  }
+  if (!fits) {
+    write_error(c, 500, "Internal Server Error", "internal",
+                "Machine report does not fit the response buffer");
+    return;
+  }
+  write_response(c, 200, "OK", "application/json", body, len);
+}
+
 static void handle_system_health(http_conn_t *c) {
   health_report_t r;
   health_getReport(&r);
@@ -4614,6 +4683,7 @@ static const route_t g_routes[] = {
     {"/api/v1/rom4", M_GET | M_HEAD | M_PUT, handle_rom4},
     {"/api/v1/rom4/data", M_GET | M_HEAD, handle_rom4_data},
     {"/api/v1/system/health", M_GET | M_HEAD, handle_system_health},
+    {"/api/v1/system/machine", M_GET | M_HEAD, handle_system_machine},
 #if defined(_DEBUG) && (_DEBUG != 0)
     {"/api/v1/debug/test/panic", M_POST, handle_debug_test},
     {"/api/v1/debug/test/hardfault", M_POST, handle_debug_test},

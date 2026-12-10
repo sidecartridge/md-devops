@@ -104,6 +104,9 @@ CMD_START_TSR		equ 6		; Install resident and boot on (tsr_function)
 ; $50 is unused in the source's allocation table.
 APP_GEMDRVEMUL			equ $0400
 CMD_GEMDRIVE_HELLO		equ ($50 + APP_GEMDRVEMUL)
+; Sent right after HELLO: which TOS booted (its OS header). HELLO's own frame
+; is left as it is; losing this one costs the TOS fields, not the boot.
+CMD_GEMDRIVE_TOS		equ ($51 + APP_GEMDRVEMUL)
 ; Diagnostic: m68k publishes the value it observes at $436 immediately
 ; after the patch so the RP can confirm the write actually landed.
 CMD_GEMDRIVE_VERIFY_MEMTOP	equ ($52 + APP_GEMDRVEMUL)
@@ -550,6 +553,17 @@ gemdrive_handshake:
 	; aconfig overrides + flags phystop mismatch + writes effective
 	; reloc/memtop back into shared variables.
 	send_sync CMD_GEMDRIVE_HELLO, 16
+
+	; Which TOS booted, from the OS header of the ROM it runs from (os_beg
+	; in the header _sysbase points at): d3 = os_version and os_conf
+	; (country * 2 + PAL), d4 = os_date (BCD MMDDYYYY).
+	move.l	sysbase.w, a0
+	move.l	8(a0), a0			; os_beg
+	move.w	2(a0), d3			; os_version
+	swap	d3
+	move.w	$1C(a0), d3			; os_conf
+	move.l	$18(a0), d4			; os_date
+	send_sync CMD_GEMDRIVE_TOS, 8
 
 	movem.l (sp)+, d0-d7/a0-a3
 	rts

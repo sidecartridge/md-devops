@@ -242,6 +242,12 @@ this one.
 
 ### The API
 
+- **Which Atari, and which TOS.** `GET /api/v1/system/machine` (and
+  `sidecart machine`) tells you what the cartridge is plugged into: the
+  machine (from its `_MCH` cookie), the TOS version and its date, its
+  country and whether it is PAL, and the RAM. The Atari reports it every
+  time it boots; after the Multi-device alone restarts, reset the Atari
+  for it to report again.
 - **`runner adv meminfo` while a program ran** marked the Runner as free, so
   a second `runner run` was accepted beside the first, and `runner status`
   forgot what was running. It now leaves both alone. One that timed out

@@ -752,6 +752,60 @@ static void test_debug_stream(void) {
   CHECK_INT(connections(), 0);
 }
 
+static void st_says(uint16_t command, uint32_t d3, uint32_t d4, uint32_t d5, uint32_t d6) {
+  uint16_t words[8] = {(uint16_t)d3, (uint16_t)(d3 >> 16), (uint16_t)d4, (uint16_t)(d4 >> 16),
+                       (uint16_t)d5, (uint16_t)(d5 >> 16), (uint16_t)d6, (uint16_t)(d6 >> 16)};
+  TransmissionProtocol protocol;
+  memset(&protocol, 0, sizeof(protocol));
+  protocol.command_id = command;
+  gemdrive_command_cb(&protocol, words);
+}
+
+static void test_machine(void) {
+  /* Before the ST has checked in: every field null, nothing made up. */
+  simple("GET", "/api/v1/system/machine");
+  CHECK_INT(status(), 200);
+  CHECK(has(body(), "\"checked_in\":false"));
+  CHECK(has(body(), "\"tos\":null"));
+  CHECK(has(body(), "\"machine\":null"));
+  CHECK(has(body(), "\"phystop\":null"));
+
+  /* Checked in, TOS not yet. */
+  st_says(GEMDRIVE_CMD_HELLO, 0x000F8000u, 0x00100000u, 1024, 0);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"checked_in\":true"));
+  CHECK(has(body(), "\"mch\":\"0x00000000\""));
+  CHECK(has(body(), "\"machine\":\"st\""));
+  CHECK(has(body(), "\"tos\":null"));
+  CHECK(has(body(), "\"phystop\":1048576"));
+  CHECK(has(body(), "\"ram_kb\":1024"));
+  CHECK(has(body(), "\"phystop_mismatch\":false"));
+  CHECK(has(body(), "\"screen_base\":1015808"));
+
+  /* And its TOS: TOS 1.04 UK, as its header says. */
+  st_says(GEMDRIVE_CMD_TOS, 0x01040007u, 0x04061989u, 0, 0);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"tos\":{\"version\":\"1.04\",\"date\":\"1989-04-06\","
+                    "\"country\":3,\"pal\":true}"));
+  CHECK_INT(atoi(header("Content-Length")), body_size());
+  simple("HEAD", "/api/v1/system/machine");
+  CHECK_INT(status(), 200);
+  CHECK_INT(body_size(), 0);
+
+  /* A Mega STE on TOS 2.06, NTSC, and an unknown cookie. */
+  st_says(GEMDRIVE_CMD_HELLO, 0x003F8000u, 0x00400000u, 4096, 0x00010010u);
+  st_says(GEMDRIVE_CMD_TOS, 0x02060006u, 0x11141991u, 0, 0);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"machine\":\"megaste\""));
+  CHECK(has(body(), "\"version\":\"2.06\",\"date\":\"1991-11-14\",\"country\":3,\"pal\":false"));
+  st_says(GEMDRIVE_CMD_HELLO, 0x003F8000u, 0x00400000u, 0, 0x00050000u);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"mch\":\"0x00050000\",\"machine\":null"));
+  CHECK(has(body(), "\"ram_kb\":null"));
+  CHECK(has(body(), "\"tos\":null"));
+  CHECK_INT(connections(), 0);
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   unit_card_dir("devops");
@@ -770,6 +824,7 @@ int main(int argc, char **argv) {
   static FATFS fs;
   CHECK_INT(f_mount(&fs, "", 1), FR_OK);
 
+  test_machine();
   test_no_card();
   CHECK_INT(sdcard_initFilesystem(&fs, "/devops"), SDCARD_INIT_OK); /* a card goes in */
   test_basics();

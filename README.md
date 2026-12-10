@@ -320,7 +320,8 @@ the rest of this README documents (`ping`, `gemdrive`, `runner`,
 
 | Family | HTTP endpoints | CLI prefix |
 | --- | --- | --- |
-| Health | `GET /api/v1/ping` | `sidecart ping` |
+| Health | `GET /api/v1/ping`, `GET /api/v1/system/health` | `sidecart ping`, `sidecart health` |
+| Machine | `GET /api/v1/system/machine`: the Atari, its TOS version, RAM | `sidecart machine` |
 | GEMDRIVE | `GET/PUT/DELETE/POST /api/v1/gemdrive/{volume,files,folders}/…` | `sidecart gemdrive …` |
 | Runner | `GET/POST /api/v1/runner/…` | `sidecart runner …` |
 | Debug | `GET /api/v1/debug`, `GET /api/v1/debug/log` | `sidecart debug …` |
