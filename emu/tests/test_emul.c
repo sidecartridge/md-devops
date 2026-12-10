@@ -139,6 +139,59 @@ static void test_meminfo(void) {
   CHECK(!emul_getRunnerMeminfo(&got));
 }
 
+/* An Advanced Runner command replaces a foreground command still waiting in
+ * the cartridge sentinel (in TSR mode, until the accessory's next turn): when
+ * it is answered, the foreground command goes back, so it is not lost with
+ * the Runner busy for good, and only while it is still the one in flight, so
+ * it never runs twice. */
+static void test_adv_keeps_command(void) {
+  /* `runner run`, then `adv meminfo` before the ST read the EXECUTE. */
+  emul_recordRunnerExecuteSubmit("/QUESTION.TOS", 1000);
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  CHECK_INT(emul_takeRunnerDisplaced(), RUNNER_CMD_EXECUTE);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0); /* put back once */
+
+  /* A second Advanced Runner command sent while the first still waits in
+   * the sentinel keeps what the first replaced. */
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  emul_recordRunnerAdvSent(RUNNER_ADV_CMD_MEMINFO);
+  CHECK_INT(emul_takeRunnerDisplaced(), RUNNER_CMD_EXECUTE);
+
+  /* The program ends before the Advanced Runner command is answered: the ST
+   * did read it, so it does not go back. */
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  emul_recordRunnerExecuteDone(42, 2000);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+
+  /* An Advanced Runner command that timed out, answered only after the
+   * next command started: the old one does not come back with it. */
+  emul_recordRunnerExecuteSubmit("/A.TOS", 3000);
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  emul_recordRunnerExecuteDone(0, 3500);
+  emul_recordRunnerCdSubmit("/FOLDER", 4000);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+  emul_recordRunnerCdDone(0, 4100);
+
+  /* A load that timed out is withdrawn and marked done: not put back. */
+  emul_recordRunnerLoadSubmit("/A.TOS", 5000);
+  emul_recordRunnerAdvSent(RUNNER_CMD_LOAD);
+  emul_recordRunnerLoadDone(0, 15000);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+
+  /* Nothing to keep: an empty sentinel, the foreground meminfo, or a
+   * foreground command with nothing in flight. */
+  emul_recordRunnerAdvSent(0);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+
+  /* The ST going down forgets it. */
+  emul_recordRunnerExecuteSubmit("/B.TOS", 6000);
+  emul_recordRunnerAdvSent(RUNNER_CMD_EXECUTE);
+  emul_resetRunnerSession();
+  CHECK_INT(emul_takeRunnerDisplaced(), 0);
+}
+
 static void test_restarting(void) {
   CHECK(!emul_isRunnerRestarting());
   emul_scheduleRunnerRelaunch(1234);
@@ -151,6 +204,7 @@ int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   test_address();
   test_meminfo();
+  test_adv_keeps_command();
   test_restarting();
   return UNIT_RESULT();
 }

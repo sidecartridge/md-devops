@@ -1685,6 +1685,14 @@ static bool runner_require_foreground(http_conn_t *c) {
          runner_require_accessory(c) && runner_require_idle(c);
 }
 
+// An Advanced Runner command, keeping a foreground command it replaces in
+// the sentinel, to be put back when it is answered (runner.c).
+static void runner_send_adv(uint32_t command) {
+  emul_recordRunnerAdvSent(
+      READ_AND_SWAP_LONGWORD(display_getCommandAddress(), 0));
+  SEND_COMMAND_TO_DISPLAY(command);
+}
+
 // A synchronous command that timed out is still in the sentinel, and the
 // ST would run it whenever it next looks: in TSR mode, as soon as the
 // accessory gets a turn again. Withdraw it, unless an Advanced Runner
@@ -2374,7 +2382,7 @@ static void handle_runner_adv_jump(http_conn_t *c) {
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerCommand(RUNNER_LAST_JUMP, now_ms);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_JUMP);
+  runner_send_adv(RUNNER_ADV_CMD_JUMP);
 
   char body[80];
   int n = snprintf(body, sizeof(body),
@@ -2476,7 +2484,7 @@ static bool adv_load_dispatch_chunk(http_conn_t *c) {
                  base, CHANDLER_SHARED_VARIABLES_OFFSET);
   SET_SHARED_VAR(19 /* SHARED_VAR_ADV_LOAD_LEN */, len, base,
                  CHANDLER_SHARED_VARIABLES_OFFSET);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_LOAD_CHUNK);
+  runner_send_adv(RUNNER_ADV_CMD_LOAD_CHUNK);
   absolute_time_t deadline =
       delayed_by_us(get_absolute_time(), ADV_LOAD_TIMEOUT_US);
   while (!emul_isRunnerAdvLoadAcked()) {
@@ -2593,7 +2601,7 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
   if (!emul_isRunnerMeminfoReady() || !emul_getRunnerMeminfo(&snap)) {
     uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
     emul_recordRunnerMeminfoSubmit(now_ms, false);
-    SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
+    runner_send_adv(RUNNER_ADV_CMD_MEMINFO);
     absolute_time_t deadline =
         delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
     while (!emul_isRunnerMeminfoReady()) {
@@ -2659,7 +2667,7 @@ static void handle_runner_adv_meminfo(http_conn_t *c) {
 
   uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
   emul_recordRunnerMeminfoSubmit(now_ms, false);
-  SEND_COMMAND_TO_DISPLAY(RUNNER_ADV_CMD_MEMINFO);
+  runner_send_adv(RUNNER_ADV_CMD_MEMINFO);
 
   absolute_time_t deadline =
       delayed_by_us(get_absolute_time(), RUNNER_MEMINFO_TIMEOUT_US);
