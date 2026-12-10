@@ -5,293 +5,131 @@
 Run programs from the GEM desktop, feed data to a program while it runs,
 and load programs that GEMDRIVE used to crash on.
 
-Most of this release is Neil Rackett's work. Chati-SidecarTridge sent the
-odd-sized read fix too, and theimann and p0b-UK found and pinned down the
-GEMDRIVE read and seek bugs on their own machines.
+Most of this release is the work of Neil Rackett
+([@neilrackett](https://github.com/neilrackett), #20): the GEMDRIVE Runner and
+its desk accessory, the rom4 area, the boot countdown that remembers your
+choice, SELECT at power-on to the Booster, the Mega STE's cache handling, the
+AUTO folder from GEMDRIVE, and the GEMDRIVE fixes for `Fseek`, odd-sized and
+long reads, `Fdatime`, `Dgetpath` and the files a program leaves open. He also
+wrote [EmuMD](https://github.com/neilrackett/emumd), the emulator DevOps is
+now checked in before it reaches a device.
 
-### Run programs from the GEM desktop: the GEMDRIVE Runner
+theimann ([@theimann](https://github.com/theimann)) found three GEMDRIVE bugs
+while developing AGT and worked out the cause of each: `Fseek` (#19), the
+last byte of odd-sized reads (#21) and reads over 4 KB that overran the
+buffer (#22). p0b-UK ([@p0b-UK](https://github.com/p0b-UK)) confirmed all
+three on a 4 MB STE with TOS 1.62.
 
-`[G]` now brings the Runner along. The Atari boots on through its AUTO
-folder to the desktop as usual, and a desk accessory, `DEVOPS.ACC`, takes
-`runner run`, `load`, `exec`, `unload` and `cd` from there. Programs started
-this way find the AUTO-folder drivers, the cookie jar and GEM already
-loaded; `[U]` starts too early for any of them.
+Several of the GEMDRIVE fixes were first made in
+[md-drives-emulator](https://github.com/sidecartridge/md-drives-emulator),
+which shares its GEMDRIVE code with DevOps.
 
-- **On by default.** `Ru[n]ner` in the GEMDRIVE section of the menu shows
-  it, and `[N]` turns it off, which makes `[G]` plain GEMDRIVE as before.
-- **Nothing to install.** The firmware writes `DEVOPS.ACC` to the GEMDRIVE
-  folder itself, and deletes it again when the Runner is off. With
-  GEMDRIVE as `C:`, GEM loads it from there; with another drive letter,
-  copy it to the root of your boot drive.
-- **`runner status`** says whether the accessory has started. After a
-  `runner reset`, wait for it before the next command.
-- **On the Atari**, the accessory's Desk menu entry shows the current
-  directory and the last command with its result.
-- **Limits.** It starts plain TOS programs, not GEM ones, and `runner res`
-  is refused under GEM. GEM gives the accessory no turn while a dialog or
-  menu is open or something is being dragged, so commands wait until then.
+Thank you all.
 
-Tested on a Mega STE with TOS 2.06, with and without an ACSI2STM hard disk,
-and in Hatari with EmuTOS.
+### New
 
-### The AUTO folder runs from GEMDRIVE
-
-With GEMDRIVE as `C:` and no other hard disk, nothing in `C:\AUTO` ran,
-because TOS looked for it on drive A:. GEMDRIVE now makes `C:` the current
-drive as it installs, so AUTO-folder drivers load. With a hard disk whose
-driver takes the boot drive, such as an ACSI2STM, TOS runs that drive's
-AUTO folder instead.
+- **The GEMDRIVE Runner.** `[G]` now brings the Runner along: the Atari boots
+  to the desktop as usual and a desk accessory, `DEVOPS.ACC`, takes
+  `runner run`, `load`, `exec`, `unload` and `cd`, with the AUTO-folder
+  drivers, the cookie jar and GEM loaded. On by default (`[N]` turns it
+  off); the firmware writes and removes `DEVOPS.ACC` itself. Plain TOS
+  programs only, and commands wait while a GEM dialog or menu is open.
+  By Neil Rackett (#20).
+- **The rom4 area:** 1 KB of the cartridge that the workstation writes over
+  HTTP (`sidecart rom4 write`) and any Atari program reads while it runs.
+  By Neil Rackett (#20).
+- **Which Atari, and which TOS:** `sidecart machine` (`GET
+  /api/v1/system/machine`) reports the machine, the TOS version and date,
+  its country, PAL or NTSC, and the RAM.
+- **The AUTO folder runs from GEMDRIVE** when it is `C:` and there is no
+  other hard disk.
+- **The boot countdown starts the mode you used last**, `[G]` or `[U]`, and
+  says which.
+- **Hold SELECT at power-on** to go straight to the Booster.
 
 ### Programs that GEMDRIVE could not load
 
-- **Programs with an odd file size** crashed in the loader (three bombs) or
-  started corrupted, because the last byte of every odd-length read arrived
-  wrong. They now load, and an odd-length `Fread` gets its last byte right.
-- **Programs with an odd-sized symbol table** bombed in the loader with an
-  address error. They now load, as they do with TOS's own loader.
-- **Programs that do not fit, or are damaged,** are refused as TOS refuses
-  them, instead of being loaded anyway. Starting one with no memory left
-  bombed the Atari; one too big for memory was loaded over the system; a
-  file cut short was run; and each refused start lost nearly all free
-  memory until the next boot. They now answer ENSMEM (-39) or EPLFMT (-66)
-  and give the memory back. **Absolute programs** (marked not to be
-  relocated) are no longer relocated, which broke their code.
-- **Programs with a very long relocation table** (more than 64 KB of it,
-  as some large programs have) were relocated wrongly: only the first
-  64 KB of the table was read, and the rest was taken from whatever was in
-  memory after it. The whole table is now read. One that is cut off, with
-  no end to it, is refused as a damaged program.
-- **On TOS 1.00 and 1.02, a program that starts another one** crashed the
-  Atari as it ended, and each program started lost a little memory. The
-  cartridge now keeps track of each program it starts, however deep.
-- **A read over 4 KB** that did not end on a 4 KB boundary could write up to
-  4 KB past the end of the program's buffer. It now stops where it should.
-- **Files and searches left open by a crashed program** no longer pile up.
-  After a few crashes GEMDRIVE ran out of handles, and GEM could not even
-  load its accessories, until the cartridge was restarted. Every Atari boot
-  now starts clean.
-- **The current directory** reached the Atari with its bytes swapped:
-  `Dgetpath` returned `\STDL` as `S\DT`.
+- **Odd file sizes** crashed or started corrupted (the last byte of an
+  odd-length read was wrong). Found and diagnosed by theimann (#21),
+  confirmed by p0b-UK, fixed by Neil Rackett.
+- **Odd-sized symbol tables** and **relocation tables over 64 KB** were
+  relocated wrongly; both now load as with TOS.
+- **Programs that do not fit, are damaged or find no memory** are refused
+  (ENSMEM, EPLFMT) and give their memory back, instead of being loaded over
+  the system. Absolute programs are no longer relocated.
+- **On TOS 1.00 and 1.02, a program that started another** crashed the Atari
+  as it ended.
+- **A read over 4 KB** could write past the end of the program's buffer.
+  Found and diagnosed by theimann (#22), confirmed by p0b-UK, fixed by
+  Neil Rackett.
 
-### Files that programs open through GEMDRIVE
+### GEMDRIVE answers as TOS does
 
-- **`Fseek` never worked**: the RP took the handle for the offset, so a seek
-  answered "invalid handle" or moved the wrong file. Programs built with
-  mintlib seek on every file they open, and `fopen(..., "a")` failed and left
-  the file locked. A seek past either end of a file is now refused with
-  `ERANGE`, as by TOS, instead of growing the file.
-- **`Fdatime`** went by the current drive rather than the file handle, and
-  its "get" returned whatever was in memory. It now acts on the handle's
-  file: get returns the file's own date and time, and set changes them.
-- **A file a program left open** when it ended, or crashed, stayed open
-  until the next boot, locked against every other open, including the
-  API's. GEMDRIVE now closes a program's files when it ends, as TOS does.
-- **On a Mega STE with its cache on**, as programs that want speed run,
-  GEMDRIVE calls were lost or answered wrong: the cache kept old copies of
-  what the cartridge said. GEMDRIVE now turns the cache off for each call
-  it answers and back on after; the CPU speed is left alone. The cartridge
-  also turns it off when the Atari boots, which a reset does not.
-- **The 16 KB that GEMDRIVE and the Runner live in** was still free memory
-  as far as TOS knew, so a program that took nearly all of it could be
-  given that area and overwrite them, and every program's stack started
-  inside it. GEMDRIVE now takes the area from TOS when it installs.
-- **Programs started with `[U]` hung or crashed as they ended** when they
-  had used GEMDRIVE. Their calls ran on TOS's small boot-time stack, and
-  GEMDRIVE's work there overwrote TOS's own variables. GEMDRIVE now does
-  its work on a stack of its own, and a call it passes on to TOS reaches
-  it with every register as the program left it.
-- **A call the Atari sent again**, because the cartridge's answer came
-  late, was carried out a second time while the program had already moved
-  on. The copy now gets the first answer and is not run again.
-
-### GEMDRIVE stays inside its folder, and answers as TOS does
-
-- **The GEMDRIVE folder could be left.** From the Atari, `Dsetpath("..")`
-  at the top of the drive made the root of the card current, so the next
-  programs read, wrote or deleted files anywhere on it. Over Wi-Fi, a path
-  with a backslash (`\..`) did the same for listings, uploads and deletes.
-  Both now stop at the folder.
-- **Errors reach your programs.** Changing to a missing folder, closing a
-  handle that is not open and failing to delete a file all answered -1
-  instead of the real GEMDOS code, so programs could not tell why.
-- **Searches end with ENMFIL (-49)**, as with TOS, and `NAME.*` and
-  `C:*.BIN` patterns find their files. `NAME.*` also finds a file called
-  just `NAME`, as TOS's does.
-- **`Frename` on the GEMDRIVE drive could be passed to TOS**, and a rename
-  on another drive taken by GEMDRIVE, depending on what the program had
-  left in a register. It now goes by the name being renamed.
-- **`Dgetpath` for the current drive** gave GEMDRIVE's folder even when
-  another drive was current. It now answers only for GEMDRIVE's own drive.
-- **`Dsetpath` with a drive letter** sets that drive's folder. With
-  GEMDRIVE's drive current, `Dsetpath("A:\FOO")` changed GEMDRIVE's folder
-  instead of A:'s, and a folder on GEMDRIVE's drive set from another drive
-  never reached it. This is what TOS 4 and EmuTOS do; TOS 1.04 to 2.06
-  themselves look the folder up on the current drive whatever the letter.
-- **`Ddelete` only removes folders** and **`Fdelete` only files**: before,
-  `Ddelete("FILE.TXT")` deleted the file.
-- **More answers as TOS gives them:** a drive letter in lowercase
-  (`c:\FILE`) reaches GEMDRIVE as `C:` does; a file with none of its
-  attribute bits set (as some PC tools leave them) and hidden files show
-  in listings, and folders only when asked for; opening a read-only file
-  for writing, or creating over it, answers EACCDN (-36); and an `Fread`
-  with a negative count reads nothing, where it copied up to 4 KB into the
-  program's buffer.
-- **Renaming a file to another drive** renamed it inside the GEMDRIVE
-  folder instead; it now answers ENSAME (-48), as TOS does. **`Fopen`
-  with mode 3** opened read-only, so the program's writes failed; it now
-  opens for reading and writing, and other modes by their low two bits,
-  as TOS does. **Deleting a file that is open** answers EACCDN (-36)
-  instead of an internal error. **A path too long for GEMDRIVE** is
-  refused (EPTHNF, -34) instead of being cut short, which could make a
-  program read, write or delete another file.
-- **Free space on a large card** showed as its size modulo 4 GB (a 32 GB
-  card had about 720 MB free): it is now capped where TOS can count it.
-
-### Copying files over Wi-Fi
-
-- **An overwrite that is cut off no longer deletes the file you had.** The
-  new copy goes to `UPLOAD~0.TMP` (or `~1`) and replaces the old one only
-  once it has arrived whole.
-- **Folders with long paths list** (48 characters and more used to drop the
-  connection), and a URL too long for the cartridge is refused instead of
-  acting on a cut-off name.
-- **The CLI tells you why**: an upload the cartridge refuses (the file
-  exists, it is busy) used to end in "cannot reach"; `get -r` of a file
-  that is already complete now just says so; listings with accented names
-  work; `debug tail` shows bytes as they come.
-- **The debug channel no longer shows stray characters** while a program
-  writes files through GEMDRIVE.
-- **`debug tail` keeps up.** A quiet stream showed a program's output up to
-  four seconds late, in one burst, and could drop a block when the network
-  was busy. Output now arrives as it is written, and far less of a burst
-  is lost: about 985 of HELLODBG's 1,000 lines, against 579 before.
-- **One failed read of the SD card no longer counts as the card pulled.**
-  A single glitch remounted the card, and every file a program or a
-  transfer had open failed from then on. The card is now read again before
-  it is given up.
-
-### Feed data to a running program: the rom4 area
-
-1 KB of the cartridge, at `$FA8B00`, that the workstation writes over HTTP
-(`PUT /api/v1/rom4`, or `sidecart rom4 write`) and any program on the
-Atari can read while it runs, in any mode. Programs find it through shared
-variables 20–22. Several writes can go in one request and are applied in
-the order given, so a program can be handed a complete update.
-
-### The boot countdown remembers your choice
-
-When nobody pressed a key, the countdown always started `[U]`. It now
-starts whichever of `[G]` and `[U]` you used last, so a power cycle comes
-back the way it went, and the countdown bar says which: `Booting GEMDRIVE
-in 20 s`. Until you first use `[G]` it is still `[U]`.
-
-### Hold SELECT at power-on to go to the Booster
-
-As in other SidecarTridge apps: hold SELECT while switching on and the
-cartridge goes straight to the Booster, to install another app or update
-this one.
-
-### The setup menu
-
-- **GEMDRIVE settings changed in the menu** — the drive letter, the
-  relocation address, `_memtop` and the Runner's hook vector — only took
-  effect from the next boot, so choosing `D:` and pressing `[G]` still
-  gave GEMDRIVE `C:`. `[G]` and `[U]` now use what the menu shows.
-- **Keys reached programs with Shift and Caps Lock attached.** The setup
-  screen asked TOS for the shift keys' state with every key and left it
-  that way, so a game that checks for a key, such as Return, missed it with
-  Caps Lock on. TOS's own setting is put back on the way out of the menu.
-- **The relocation address and `_memtop` are checked as you type them.**
-  An odd address (the Atari bombs on it), anything after the number, an
-  address below `$800` or past the end of the Atari's RAM is refused, with
-  the reason, instead of being stored.
-- **Settings can no longer overwrite the Booster's.** A damaged entry in the
-  Booster's list of apps could have this app write its settings over that
-  list; and a start-up that ran out of memory could erase the app's
-  settings. Both now hand over to the Booster and leave the flash alone.
+- **`Fseek` never worked** (it took the handle for the offset), so programs
+  built with mintlib failed to append. A seek outside the file now answers
+  `ERANGE`. Found and diagnosed by theimann (#19), confirmed by p0b-UK,
+  fixed by Neil Rackett.
+- **Programs can no longer leave the GEMDRIVE folder**, from the Atari
+  (`..` at the top) or over Wi-Fi (`\..`).
+- **The right error codes** reach programs, where many answered -1, and
+  searches end with ENMFIL. `NAME.*`, `C:*.BIN` and lowercase drive letters
+  work; hidden files and files with no attribute bits are listed.
+- **Fixed:** `Fdatime` (it ignored its handle), `Dgetpath` (bytes swapped,
+  wrong drive), `Dsetpath` with a drive letter, `Frename` (to another drive
+  it now answers ENSAME), `Ddelete`/`Fdelete` on the wrong kind of entry,
+  `Fopen` mode 3, deleting an open file, read-only files, paths too long
+  (refused, not cut short), and free space on large cards.
+- **A program's files and searches are closed when it ends**, and every
+  Atari boot starts clean, so handles no longer run out after crashes.
+- **GEMDRIVE takes its 16 KB from TOS's free memory** and works on a stack
+  of its own, so programs can no longer overwrite it, and `[U]` programs
+  that used files no longer hang as they end.
+- **On a Mega STE with its cache on**, GEMDRIVE and the Runner switch it
+  off around their traffic, which lost or garbled calls before.
+- **A call the Atari sends again** is no longer carried out twice.
 
 ### The Runner
 
-- **Every `runner load` lost a little of the Atari's memory**, 14 bytes or
-  more, which `runner unload` never gave back: after many load and unload
-  cycles, programs had less memory to start in. It is all given back now.
-- **On a Mega STE with its cache on**, the Runner's commands could be
-  missed, or their answers lost. The ones that reach a running program,
-  such as `runner reset` and `runner adv meminfo`, are now seen within
-  about half a second whatever the program does with the cache, and
-  DEVOPS.ACC turns the cache off while it talks to the cartridge, for a
-  desktop set up to run fast. A program the accessory starts still gets
-  the desktop's cache.
-- **Running a program again under `[U]` could crash the Atari as it ended**,
-  mostly a program that read or wrote files, on its second or third run.
-  The Runner's place on TOS's stack was where every program's interrupts
-  land, and a timer interrupt inside the screen interrupt reached it. The
-  Runner now keeps a stack of its own. Seen on TOS 1.04, 1.62 and 2.06.
-- **A Runner command sent while a program read or wrote files could damage
-  the file**: `runner adv meminfo` or `runner adv load` in the middle of a
-  write left the file a block short, and a read could return the wrong
-  block. Those commands now wait until GEMDRIVE has finished its call; if
-  one call lasts over a second (a very large single read or write) they
-  answer `504`, and can be sent again.
-- **A Runner command sent just as a program ended** could take the place of
-  the Runner's report, and the Runner then looked busy until a reset. The
-  same went for the GEM desk accessory's reports. They now wait for the
-  report too.
-- **`runner meminfo`** gave the address of TOS's ROM header as the running
-  program's basepage. It now reports the real one.
-- **A `load` or `unload` that timed out** was still carried out later, when
-  the Atari next looked, after the API had reported it as failed. It is now
-  withdrawn.
+- **Running a program again under `[U]`** could crash the Atari as it ended
+  (TOS 1.04, 1.62, 2.06): the Runner now has a stack of its own.
+- **`runner adv` commands sent while a program used files** could damage the
+  file. They now wait for GEMDRIVE, or answer `504` after a second.
+- **`runner load`/`unload` lost memory on every load**; it is all given back
+  now. A `load` or `unload` that timed out is withdrawn, not run later.
+- **The Runner no longer stays busy** when a command arrived as a program
+  ended, and `runner meminfo` reports the program's real basepage.
 
-### The API
+### Wi-Fi, the SD card and the API
 
-- **Which Atari, and which TOS.** `GET /api/v1/system/machine` (and
-  `sidecart machine`) tells you what the cartridge is plugged into: the
-  machine (from its `_MCH` cookie), the TOS version and its date, its
-  country and whether it is PAL, and the RAM. The Atari reports it every
-  time it boots; after the Multi-device alone restarts, reset the Atari
-  for it to report again.
-- **`runner adv meminfo` while a program ran** marked the Runner as free, so
-  a second `runner run` was accepted beside the first, and `runner status`
-  forgot what was running. It now leaves both alone. One that timed out
-  also made every later `runner adv load` fail with `ram_overflow` until
-  the Atari was reset.
-- **A Runner command sent right after `runner reset`** could cancel the
-  reset, or be lost in it. Until the Runner is back, the others now
-  answer `503` and can be sent again.
-- **`sidecart rom4 write` with an `offset` the cartridge could not read**
-  (a bad `%` escape, or none) wrote the data as if it were frames, at
-  offset 0. It is now refused.
-- **A file that is open on the Atari** made a download, a listing or a
-  delete answer `500 disk_error`; it now answers `409 conflict`, and an
-  upload with no card in answers *no SD card*, as the other routes do.
-  `HEAD` requests get the headers only, and `HEAD runner/meminfo` no
-  longer stops the Atari to ask it.
-- **A `debug tail` that went away without closing** (a laptop asleep, a
-  dropped network) kept one of the two connections until the cartridge
-  restarted. It is now let go within about a minute.
-- **Every 503 reply** carries `Retry-After: 1`, as documented. Three kinds
-  of error left it out.
-- **The Runner's *busy* reply** had an empty body, so the CLI could only
-  print `error (503):`. It now carries the usual error message.
+- **An overwrite that is cut off keeps your original file.**
+- **A pulled SD card** is answered `no_sd_card` at once, and one failed read
+  no longer counts as a pull.
+- **`debug tail` keeps up**, shows no stray characters, and a client that
+  vanished no longer keeps a connection.
+- **Clearer answers:** `409` for a file open on the Atari, `503` with
+  `Retry-After` while the Runner restarts after `runner reset`, long folder
+  paths list, too-long URLs and a rom4 write with an unreadable offset are
+  refused, and the CLI says why a command failed.
+
+### The setup menu
+
+- **Changes apply on this boot**: a new drive letter or address is used by
+  the next `[G]` or `[U]`.
+- **Keys reach programs without the Shift and Caps Lock state** attached
+  (Return was missed with Caps Lock on).
+- **Addresses are checked as you type them**, and the app's settings can no
+  longer overwrite the Booster's.
 
 ### For developers
 
-- GEMDRIVE's XBRA header (`SDGD`) now sits right in front of its trap #1
-  entry, so tools that walk the GEMDOS chain find it and the handlers
-  below it.
-- `QUESTION.TOS` is a known-answer test for the Runner: it writes
-  `ANSWER.TXT` containing `42` and exits with 42. `ROM4CHK.TOS` prints the
-  rom4 area to the debug stream.
-- The cartridge code is at 10,076 of its 10,240 bytes.
-- **The firmware runs in Hatari.** [EmuMD](https://github.com/neilrackett/emumd)
-  builds its C code for your computer and runs it in its fork of Hatari,
-  with the cartridge on the ST's port, a folder as the microSD card and the
-  HTTP API reachable from your computer. `tools/dev/emu_check.py` boots an
-  ST, an STE and a Mega STE and checks GEMDRIVE, the Runner and the API;
-  see `emu/README.md`. `GDTEST.TOS` (`target/atarist/test/gemdos-io`) checks
-  GEMDOS reads and seeks on the GEMDRIVE drive.
-- CI installs `stcmd` from atarist-toolkit-docker v1.5.0.
+- **The firmware runs in Hatari.** [EmuMD](https://github.com/neilrackett/emumd),
+  by Neil Rackett, runs the firmware's C code and cartridge in its fork of
+  Hatari; `tools/dev/emu_check.py` checks an ST, an STE and a Mega STE.
+- **Test programs** in `target/atarist/test`: GDTEST, GDMORE, LOADTEST,
+  IOSTRESS, CONTERM and HOLDOPEN check GEMDRIVE, the loader and the API;
+  `QUESTION.TOS` and `ROM4CHK.TOS` (Neil Rackett) the Runner and rom4.
+- GEMDRIVE's XBRA header (`SDGD`) sits in front of its trap #1 entry.
+- The cartridge code is at 10,084 of its 10,240 bytes.
 
 ## v1.1.0 (2026-09-17) — robustness
 
