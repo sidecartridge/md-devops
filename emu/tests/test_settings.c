@@ -2,6 +2,18 @@
  * the refusals that keep a save from erasing flash that is not its own.
  * UNITS: rp/src/settings/settings.c
  */
+#include "debug.h"
+
+/* What the library says on the debug console, to be read back. */
+#include <stdio.h>
+static char said[4096];
+#undef DPRINTF
+#define DPRINTF(...)                                              \
+  do {                                                            \
+    size_t used_ = strlen(said);                                  \
+    snprintf(said + used_, sizeof(said) - used_, __VA_ARGS__);    \
+  } while (0)
+
 #include "settings.c"
 
 #include "constants.h"
@@ -157,10 +169,45 @@ static void test_refusals(void) {
   CHECK_INT(mdfw_flash[AREA], 0xFF);
 }
 
+/* A key as flash can hold it, with no NUL inside its field: what comes after
+ * the field is not part of the key. */
+static void test_key_bounds(void) {
+  char field[SETTINGS_MAX_KEY_LENGTH + 2];
+  memset(field, 'A', SETTINGS_MAX_KEY_LENGTH);
+  field[SETTINGS_MAX_KEY_LENGTH] = 'x'; /* not a key's character */
+  field[SETTINGS_MAX_KEY_LENGTH + 1] = '\0';
+  CHECK_INT(checkKeyFormat(field), 0);
+  field[SETTINGS_MAX_KEY_LENGTH - 1] = 'x'; /* the field's last one still counts */
+  said[0] = '\0';
+  CHECK_INT(checkKeyFormat(field), -1);
+  CHECK(strstr(said, "Ax'.") != NULL); /* the message stops there too */
+
+  /* An entry in flash with such a key and a type that is none: the message
+   * that names the key does not run on into the value. */
+  SettingsContext ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  CHECK_INT(settings_init(&ctx, defaults, 3, AREA, AREA_SIZE, MAGIC, VERSION), NOTHING_STORED);
+  CHECK_INT(settings_save(&ctx, true), 0);
+  SettingsConfigEntry *stored = (SettingsConfigEntry *)&mdfw_flash[AREA] + 1;
+  memset(stored->key, 'A', sizeof(stored->key));
+  memset(&stored->dataType, 'T', sizeof(stored->dataType));
+  snprintf(stored->value, sizeof(stored->value), "VALUE");
+  said[0] = '\0';
+  SettingsContext again;
+  memset(&again, 0, sizeof(again));
+  settings_init(&again, defaults, 3, AREA, AREA_SIZE, MAGIC, VERSION);
+  CHECK(strstr(said, "Invalid type format for key AAA") != NULL);
+  CHECK(strstr(said, "VALUE") == NULL);
+  settings_deinit(&again);
+  settings_erase(&ctx);
+  settings_deinit(&ctx);
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   test_defaults_and_storage();
   test_slots();
   test_refusals();
+  test_key_bounds();
   return UNIT_RESULT();
 }
