@@ -162,7 +162,7 @@ The UART and USB CDC ports are found by their USB names (`--uart`, `--cdc` to gi
 `--no-serial` for EmuMD, which has neither). When `console.py watch` already holds the UART, what
 it logs during the run is copied instead. They explain a failure; they do not decide one. `--rounds N` runs the
 programs N times in a row, `--during` repeats a sidecart command beside each one, as in
-`emu_check.py`. `--check transfer` sends a 4 MB file up and down and compares it byte for byte,
+`emu_check.py`. `--check transfer` sends a file (4 MB, or `--transfer-mb N`) up and down and compares it byte for byte,
 then cuts an upload off half way and checks nothing was left on the card; `--check reset-run` resets
 the ST through the Runner and checks that `runner run` is refused (503) until the Runner is back,
 then accepted. `--check wifi` makes the firmware leave the network, then point its gateway at an address

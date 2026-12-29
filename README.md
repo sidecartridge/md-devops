@@ -599,7 +599,9 @@ $ python3 cli/sidecart.py gemdrive put GAME.TOS -f               # overwrite
 $ python3 cli/sidecart.py gemdrive put build/GAME.TOS /GAMES/ -f # different remote dir
 ```
 
-Per-request cap: 4 MB. `Content-Length` is required;
+One file can be up to 64 MB; the folder itself has no limit. While a
+file is on its way, other uploads and downloads answer `503 busy`.
+`Content-Length` is required;
 `Transfer-Encoding: chunked` uploads are rejected.
 
 ### `gemdrive rm REMOTE` — delete a file

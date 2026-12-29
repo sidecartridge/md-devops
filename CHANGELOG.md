@@ -8,6 +8,12 @@ Fixes for what users reported after v1.2.0.
   and `sidecart machine` and `runner meminfo` counted 640 KB. Reported by
   [@darrenbirks](https://github.com/darrenbirks) (#57). The same fault on an ST
   with 2 MB, which counted 2,176 KB, is fixed too.
+- **Files up to 64 MB can be sent to the GEMDRIVE folder.** The limit was 4 MB
+  for each file, too little for a game with large data files. Reported by
+  [@theimann](https://github.com/theimann) (#56). What `runner adv load` puts
+  in the ST's memory stays at 4 MB.
+- **A full card says so.** An upload that no longer fits ends with "The SD card
+  is full" instead of a write error.
 
 ## v1.2.0 (2026-12-10) — the GEMDRIVE Runner
 
