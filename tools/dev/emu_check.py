@@ -10,7 +10,8 @@ reachable from this computer and checks, in order:
   gemdrive   the firmware has its GEMDRIVE folder ready
   http       the HTTP API answers GET /api/v1/ping
   machine    GET /api/v1/system/machine names the machine and the TOS it
-             booted, as the TOS image's own OS header says
+             booted, as the TOS image's own OS header says, and its RAM
+             agrees with _phystop
   runner     the boot countdown has started the Runner on the ST
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
              goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
@@ -61,16 +62,21 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, checked on request (--machine st100 / st102), not by "all".
+# Older TOS, and an ST with one bank of 512 KB or 2 MB, checked on request
+# (--machine st100 / st102 / st512 / st2m), not by "all".
 EXTRA_MACHINES = {
     "st100": ("st", "emu/tos/tos100uk.img"),
     "st102": ("st", "emu/tos/tos102uk.img"),
+    "st512": ("st", "emu/tos/tos104uk.img"),
+    "st2m": ("st", "emu/tos/tos104uk.img"),
 }
+MEMSIZE = {"st512": "0", "st2m": "2"}  # Hatari's --memsize in MB; 0: 512 KB
+RAM_KB = {"st512": 512, "st2m": 2048}  # what system/machine should then say
 FIRST_PORT = 8080
 # The family GET /api/v1/system/machine should name for each (Hatari sets
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
 EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
-                    "st100": "st", "st102": "st"}
+                    "st100": "st", "st102": "st", "st512": "st", "st2m": "st"}
 
 
 def tos_header(image: Path) -> dict:
@@ -204,6 +210,7 @@ class Run:
             [f"wifi_forward=tcp:{self.port}:80", f"flash={self.flash}"],
             ["--cmd-fifo", str(self.fifo), "--screenshot-dir", str(self.work),
              "--confirm-quit", "false"]
+            + (["--memsize", MEMSIZE[self.machine]] if self.machine in MEMSIZE else [])
             # More Hatari options for a hunt, e.g. "--trace gemdos,cpu_exception".
             + os.environ.get("EMU_CHECK_HATARI_ARGS", "").split(),
             timeout=self.args.timeout)
@@ -297,6 +304,10 @@ class Run:
         if got.get("machine") != EXPECTED_MACHINE[self.machine]:
             problems.append(f"machine {got.get('machine')!r} (_MCH {got.get('mch')}), "
                             f"expected {EXPECTED_MACHINE[self.machine]!r}")
+        if got.get("phystop_mismatch") is not False:
+            problems.append(f"phystop {got.get('phystop')} against ram_kb {got.get('ram_kb')}")
+        if got.get("ram_kb") != RAM_KB.get(self.machine, got.get("ram_kb")):
+            problems.append(f"ram_kb {got.get('ram_kb')}, expected {RAM_KB[self.machine]}")
         if not got.get("checked_in"):
             problems = ["the ST never checked in"]
         self.record("machine", not problems, "; ".join(problems) or

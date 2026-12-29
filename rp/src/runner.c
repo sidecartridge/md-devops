@@ -120,6 +120,13 @@ static void __not_in_flash_func(runner_command_cb)(
       snap.basepage  = ((uint32_t)payload[8] << 16) | payload[9];
       snap.bank0_kb  = payload[10];
       snap.bank1_kb  = payload[11];
+      // 128 KB is also what the MMU's value for no second bank decodes to:
+      // TOS's RAM then ends where the first bank does (see GEMDRIVE's HELLO).
+      if ((snap.bank0_kb == 512 || snap.bank0_kb == 2048) &&
+          snap.bank1_kb == 128 &&
+          snap.phystop == ((uint32_t)snap.bank0_kb << 10)) {
+        snap.bank1_kb = 0;
+      }
       uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
       DPRINTF("Runner: MEMINFO done, phystop=0x%08lX, banks=%u/%u kB\n",
               (unsigned long)snap.phystop, (unsigned)snap.bank0_kb,

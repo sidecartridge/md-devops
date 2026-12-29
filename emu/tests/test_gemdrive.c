@@ -757,6 +757,36 @@ static void test_machine(void) {
   CHECK(m.phystopMismatch); /* 4 MB said, 1 MB in the banks */
 }
 
+/* HELLO's RAM against _phystop: {_phystop, KB from the banks, KB reported,
+ * mismatch}. The MMU has one value for a second bank of 128 KB and for no
+ * second bank, so a 512 KB ST sends 640. */
+static void test_ram(void) {
+  static const struct {
+    uint32_t phystop, sentKb, ramKb;
+    bool mismatch;
+  } cases[] = {
+      {0x00080000u, 640, 512, false},   /* 512 KB */
+      {0x00200000u, 2176, 2048, false}, /* 2 MB */
+      {0x000A0000u, 640, 640, false},   /* the second bank is there */
+      {0x00220000u, 2176, 2176, false},
+      {0x00400000u, 4096, 4096, false},
+      {0x00080000u, 1024, 1024, true}, /* _phystop lowered */
+      {0x000E0000u, 1024, 1024, true}, /* by 128 KB, with 512 KB in each bank */
+      {0x003E0000u, 4096, 4096, true},
+      {0x00070000u, 640, 640, true},
+      {0x00080000u, 0, 0, false}, /* banks the ST did not recognise */
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    gemdrive_machine_t m;
+    args(0x00078000u, cases[i].phystop, cases[i].sentKb, 0);
+    send(GEMDRIVE_CMD_HELLO);
+    CHECK(gemdrive_getMachine(&m));
+    CHECK_INT(m.phystop, cases[i].phystop);
+    CHECK_INT(m.totalRamKb, cases[i].ramKb);
+    CHECK_INT(m.phystopMismatch, cases[i].mismatch);
+  }
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   unit_card_dir("devops");
@@ -794,5 +824,6 @@ int main(int argc, char **argv) {
   test_seek_read();
   test_search();
   test_machine();
+  test_ram();
   return UNIT_RESULT();
 }

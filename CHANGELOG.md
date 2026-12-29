@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.1 (unreleased)
+
+Fixes for what users reported after v1.2.0.
+
+- **An ST with 512 KB reports 512 KB.** The menu showed `(!)` beside Phystop,
+  and `sidecart machine` and `runner meminfo` counted 640 KB. Reported by
+  [@darrenbirks](https://github.com/darrenbirks) (#57). The same fault on an ST
+  with 2 MB, which counted 2,176 KB, is fixed too.
+
 ## v1.2.0 (2026-12-10) — the GEMDRIVE Runner
 
 Run programs from the GEM desktop, feed data to a program while it runs,

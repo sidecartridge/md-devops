@@ -22,7 +22,8 @@ The exit code is the number of tests that failed or did not build.
 | `test_http.c` | How a request is read: percent-encoding, query strings, JSON bodies, and the rules that keep a path inside the GEMDRIVE folder and its names 8.3 |
 | `test_chandler.c` | Commands from the ST: frames, the checksum, one command at a time, and a command sent again answered without running twice |
 | `test_emul.c` | The menu's check of a typed address; the Runner's memory snapshot and busy state |
-| `test_settings.c` | Settings: defaults, what is saved and read back, and the refusals that keep a save from erasing flash that is not its own |
+| `test_runner.c` | The Runner's memory report: the bank sizes of a 512 KB and a 2 MB ST |
+| `test_settings.c` | Settings: defaults, what is saved and read back, a stored key with no terminator, and the refusals that keep a save from erasing flash that is not its own |
 | `test_aconfig.c` | Finding the app's settings sector, and not following one outside the settings area |
 | `test_debugcap.c` | The debug ring and its readers: order, each reader's own place, and what a reader left behind loses |
 | `test_sdcard.c` | When the microSD card counts as gone, and how it comes back. Device-only code, so the SD driver is faked (`diskio.h`) |

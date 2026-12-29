@@ -301,7 +301,7 @@ alone it answers `checked_in: false` until the ST is reset.
 | `tos.pal` | Bit 0 of `os_conf`: `true` for a PAL TOS, `false` for NTSC. |
 | `tos` | `null` if the ST checked in but its TOS details did not arrive (they are sent right after, in a command of their own). |
 | `phystop` | `_phystop` (`$42E`): the top of ST RAM as TOS sees it. |
-| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`); `null` when the configuration is not one the firmware knows. |
+| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`), without the second bank when `phystop` is where the first one ends (512 KB, 2 MB); `null` when the configuration is not one the firmware knows. |
 | `phystop_mismatch` | `true` when `phystop` and `ram_kb` disagree, the sign of a program that lowered `_phystop` and survived a warm reset (the menu shows `(!)`): power-cycle the ST. |
 | `screen_base` | The screen's address (XBIOS `Logbase`) at boot. |
 
@@ -1028,10 +1028,13 @@ Bank decode table (matches Atari ST hardware):
 | Nibble (bin) | bank0 | bank1 |
 | ------------ | ----- | ----- |
 | `0000`       | 128   | 128   |
-| `0100`       | 512   | 128   |
+| `0100`       | 512   | 128, or 0 |
 | `0101`       | 512   | 512   |
-| `1000`       | 2048  | 128   |
+| `1000`       | 2048  | 128, or 0 |
 | `1010`       | 2048  | 2048  |
+
+The MMU has one value for a second bank of 128 KB and for no second bank.
+`bank1_kb` is 0 when `phystop` is where the first bank ends, as on a 512 KB ST.
 
 **`curl`**:
 ```sh
