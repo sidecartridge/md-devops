@@ -5,6 +5,7 @@
 #
 #   1. cli/test_sidecart.py    the host CLI's unit tests
 #   2. emu/tests/run.py        the firmware's unit tests, built for this computer
+#                              (and that building again rebuilds nothing)
 #   3. tools/dev/emu_check.py  the ST's test programs in EmuMD: LOADTEST,
 #                              GDTEST and CONTERM on an ST, an STE and a Mega
 #                              STE under [U] and [G], and LOADTEST and GDTEST
@@ -61,6 +62,10 @@ if [ "$quick" -eq 0 ]; then
 fi
 
 step "firmware unit tests" python3 emu/tests/run.py
+# Machines started together share the plugin: a start that relinks it takes it
+# away from the others.
+step "no rebuild without a change" bash -c \
+  'old=$(ls -i build/devops.mdfw) && tools/dev/mdfw.sh build && [ "$old" = "$(ls -i build/devops.mdfw)" ]'
 
 if [ "$quick" -eq 0 ]; then
   G=target/atarist/test/gemdos-io/dist/GDTEST.TOS

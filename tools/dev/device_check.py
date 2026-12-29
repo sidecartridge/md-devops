@@ -339,24 +339,26 @@ class Check:
                       result["exit_code"] == 0 else "fail", result["detail"])
 
     def check_transfer(self):
-        """--check transfer: a 4 MB file up and down, byte for byte; then an
-        upload cut off half way, which must leave nothing on the card."""
+        """--check transfer: a file of --transfer-mb up and down, byte for
+        byte; then an upload cut off half way, which must leave nothing on the
+        card."""
+        mb = self.args.transfer_mb
         before = self.api.get("/api/v1/system/health")
-        data = os.urandom(4 * 1024 * 1024)
+        data = os.urandom(mb * 1024 * 1024)
         start = time.time()
-        status = self.api.put_file("XFER4MB.BIN", data)
+        status = self.api.put_file("XFER.BIN", data)
         up = time.time() - start
-        if not self.step("transfer: 4 MB up", "pass" if status in (200, 201) else "fail",
+        if not self.step(f"transfer: {mb} MB up", "pass" if status in (200, 201) else "fail",
                          f"HTTP {status} in {up:.1f} s ({len(data) / up / 1024:.0f} KB/s)"):
             return
         start = time.time()
-        back = self.api.get_file("XFER4MB.BIN")
+        back = self.api.get_file("XFER.BIN")
         down = time.time() - start
         same = back is not None and hashlib.md5(back).digest() == hashlib.md5(data).digest()
-        self.step("transfer: 4 MB down", "pass" if same else "fail",
+        self.step(f"transfer: {mb} MB down", "pass" if same else "fail",
                   f"{'identical' if same else 'DIFFERENT' if back else 'not read'}"
                   f" in {down:.1f} s ({len(data) / down / 1024:.0f} KB/s)")
-        self.api.delete_file("XFER4MB.BIN")
+        self.api.delete_file("XFER.BIN")
 
         # An upload whose client goes away half way.
         host, _, port = self.args.host.partition(":")
@@ -605,13 +607,16 @@ def main() -> int:
                     'e.g. "runner adv meminfo"')
     ap.add_argument("--check", action="append", default=[],
                     choices=["transfer", "wifi", "sd-pull", "locked", "soak", "reset-run"],
-                    help="transfer: 4 MB up and down, and an upload cut off; wifi: the "
+                    help="transfer: a file up and down, and an upload cut off; wifi: the "
                     "device rejoins by itself (debug build, probe); sd-pull: pull the card "
                     "and put it back when told; locked: a file "
                     "a program has open answers 409 (HOLDOPEN.TOS); soak: --soak-cycles of the "
                     "Runner's load, exec and unload, memory measured before and after; "
                     "reset-run: runner reset, "
                     "then run refused until the Runner is back (repeatable)")
+    ap.add_argument("--transfer-mb", type=int, default=4, metavar="N",
+                    help="size of --check transfer's file (default 4; the device "
+                         "takes up to 64)")
     ap.add_argument("--soak-cycles", type=int, default=20, metavar="N",
                     help="cycles for --check soak (default 20)")
     ap.add_argument("--machine", help="name the machine (default: read over the probe)")

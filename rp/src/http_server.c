@@ -76,8 +76,13 @@ extern unsigned char __rom_in_ram_start__[];
 // straight into FatFs without buffering here.
 #define HTTP_REQUEST_BODY_BUF_BYTES 256
 
-// Hard cap on a single upload (PUT) body. Per the locked spec.
-#define HTTP_MAX_UPLOAD_BYTES (4u * 1024u * 1024u)
+// Hard cap on one file sent to the GEMDRIVE folder. The folder itself has
+// none. An upload holds the body-stream lock until it ends, so this also
+// bounds how long other transfers answer 503 busy.
+#define HTTP_MAX_UPLOAD_BYTES (64u * 1024u * 1024u)
+
+// Hard cap on the body of a Runner load, which goes into the ST's memory.
+#define HTTP_MAX_LOAD_BYTES (4u * 1024u * 1024u)
 
 // Idle-connection sweeper. tcp_poll fires every HTTP_POLL_INTERVAL slow
 // ticks, and a slow tick is 500 ms, so interval 8 is one call every 4 s --
@@ -146,6 +151,7 @@ typedef struct http_conn {
   bool has_chunked_te;
   bool content_type_json;  // request Content-Type starts with application/json
   bool has_content_length;
+  bool content_length_invalid;  // syntactically present but unparseable
   size_t content_length;
 
   // Request body (POST/PUT for non-streaming routes only).
@@ -186,6 +192,7 @@ typedef struct http_conn {
   bool upload_was_overwrite;       // true -> reply 200, false -> 201 Created
   bool upload_to_temp;             // upload_abs is the temporary file
   uint32_t upload_received;        // bytes already written to file
+  uint32_t upload_longest_us;      // slowest f_write, for the debug trace
   char upload_norm[HTTP_PATH_BUF_BYTES];      // for response Location: /api/v1/gemdrive/files<rel>
   char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // file being written; for cleanup f_unlink
 
@@ -246,6 +253,7 @@ static void write_response_ex(http_conn_t *c, int status, const char *reason,
 static void write_error(http_conn_t *c, int status, const char *reason,
                         const char *code_symbol, const char *message);
 static void write_fs_error(http_conn_t *c, FRESULT fr, const char *message);
+static void write_upload_error(http_conn_t *c, FRESULT fr);
 static void write_405(http_conn_t *c, const char *allow);
 static void write_no_card(http_conn_t *c);
 
@@ -365,11 +373,15 @@ static bool upload_drain_pbuf(http_conn_t *c, struct pbuf *seg, size_t off,
     // is still reported as one (CLAUDE.md).
     health_setPhase(HEALTH_PHASE_HTTP_REQUEST);
     health_feed();
+    uint32_t start_us = time_us_32();
     FRESULT fr = f_write(&c->upload_file, c->resp, (UINT)chunk, &written);
+    uint32_t took_us = time_us_32() - start_us;
+    if (took_us > c->upload_longest_us) c->upload_longest_us = took_us;
     health_feed();
     if (fr != FR_OK || written != chunk) {
-      DPRINTF("http_server: upload f_write failed (%d, %u/%zu)\n", (int)fr,
-              (unsigned)written, chunk);
+      DPRINTF("http_server: upload f_write failed (%d, %u/%zu) after %lu ms\n",
+              (int)fr, (unsigned)written, chunk,
+              (unsigned long)(took_us / 1000u));
       *fr_out = fr;
       return false;
     }
@@ -410,6 +422,24 @@ static void conn_touch(http_conn_t *c) {
   c->last_activity_ms = (uint32_t)to_ms_since_boot(get_absolute_time());
 }
 
+// Close an upload that will not be kept and delete what it wrote. When FatFs
+// cannot write a file out it keeps it open, and an open file cannot be
+// deleted, or replaced by a later upload, until the card is mounted again: so
+// a close that fails is tried once more. Returns whether the file is gone.
+static bool upload_discard(http_conn_t *c) {
+  if (c->upload_file_open) {
+    health_setPhase(HEALTH_PHASE_HTTP_REQUEST);
+    health_feed();  // a failing card uses up its timeouts each time
+    if (f_close(&c->upload_file) != FR_OK) {
+      health_feed();
+      f_close(&c->upload_file);
+      health_feed();
+    }
+    c->upload_file_open = false;
+  }
+  return c->upload_abs[0] != '\0' && f_unlink(c->upload_abs) == FR_OK;
+}
+
 // Everything this connection holds that is not the pcb. Split out of
 // conn_close so the error path can release it too: lwIP frees the pcb itself
 // and calls srv_err_cb, which used to drop the slot and leak the rest -- the
@@ -430,13 +460,7 @@ static void conn_release_resources(http_conn_t *c) {
   // upload was interrupted (peer aborted, idle timeout, write error)
   // — close the FIL and unlink the partial file so we don't leave
   // junk on disk.
-  if (c->upload_file_open) {
-    f_close(&c->upload_file);
-    c->upload_file_open = false;
-    if (c->upload_abs[0] != '\0') {
-      f_unlink(c->upload_abs);
-    }
-  }
+  if (c->upload_file_open) upload_discard(c);
   if (c->holds_body_lock) {
     g_body_stream_busy = false;
     c->holds_body_lock = false;
@@ -583,9 +607,7 @@ static err_t __not_in_flash_func(srv_recv_cb)(void *arg, struct tcp_pcb *pcb, st
     bool written = upload_drain_pbuf(c, p, 0, take, &fr);
     pbuf_free(p);
     if (!written) {
-      // Surface 500 to the client; conn_close closes the FIL and
-      // unlinks the partial file when the response has been drained.
-      write_fs_error(c, fr, "f_write failed mid-upload");
+      write_upload_error(c, fr);
       return conn_takeAborted() ? ERR_ABRT : ERR_OK;
     }
     c->upload_received += take;
@@ -729,6 +751,22 @@ static hc_method_t parse_method(const char *s, size_t n) {
   return HM_UNKNOWN;
 }
 
+// Decimal digits only, with blanks allowed after them. A length that does not
+// fit in 32 bits becomes the largest that does, which is over every cap, so
+// it is refused as too large instead of being taken for its low bits.
+static bool parse_content_length(const char *value, size_t *length) {
+  uint32_t n = 0;
+  const char *p = value;
+  for (; *p >= '0' && *p <= '9'; p++) {
+    uint32_t digit = (uint32_t)(*p - '0');
+    n = (n > (UINT32_MAX - digit) / 10u) ? UINT32_MAX : n * 10u + digit;
+  }
+  if (p == value) return false;
+  while (*p == ' ' || *p == '\t') p++;
+  *length = n;
+  return *p == '\0';
+}
+
 static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
                                size_t body_off) {
   // Request line
@@ -809,7 +847,12 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
           c->has_chunked_te = true;
         }
       } else if (strncasecmp_n(name, "Content-Length", 15) == 0) {
-        c->content_length = (size_t)atoi(value);
+        // A second one is refused too: which of them the body follows
+        // cannot be known.
+        if (c->has_content_length ||
+            !parse_content_length(value, &c->content_length)) {
+          c->content_length_invalid = true;
+        }
         c->has_content_length = true;
       } else if (strncasecmp_n(name, "Content-Type", 13) == 0) {
         // Match the media-type prefix; ignore any "; charset=..." tail.
@@ -864,6 +907,11 @@ static void parse_and_dispatch(http_conn_t *c, struct pbuf *seg,
   if (c->has_chunked_te) {
     write_error(c, 411, "Length Required", "length_required",
                 "chunked transfer-encoding not supported; send Content-Length");
+    return;
+  }
+  if (c->content_length_invalid) {
+    write_error(c, 400, "Bad Request", "bad_request",
+                "Content-Length must be one number");
     return;
   }
   if (c->method == HM_UNKNOWN) {
@@ -2542,9 +2590,9 @@ static bool handle_runner_adv_load_init(http_conn_t *c, struct pbuf *seg,
                 "Content-Length required for streaming load");
     return false;
   }
-  if (c->content_length > HTTP_MAX_UPLOAD_BYTES) {
+  if (c->content_length > HTTP_MAX_LOAD_BYTES) {
     write_error(c, 413, "Payload Too Large", "payload_too_large",
-                "Body exceeds 4 MB upload cap");
+                "Body exceeds the 4 MB load cap");
     return false;
   }
 
@@ -4279,10 +4327,11 @@ static bool upload_replace_target(http_conn_t *c) {
 // lock table (FF_FS_LOCK in ffconf.h) would block any future delete
 // or overwrite of the same name until the next power cycle.
 static void upload_finish_ok(http_conn_t *c) {
+  uint32_t start_us = time_us_32();
   FRESULT close_fr = FR_OK;
   if (c->upload_file_open) {
     close_fr = f_close(&c->upload_file);
-    c->upload_file_open = false;
+    c->upload_file_open = (close_fr != FR_OK);
   }
   if (c->holds_body_lock) {
     g_body_stream_busy = false;
@@ -4290,15 +4339,18 @@ static void upload_finish_ok(http_conn_t *c) {
   }
   if (close_fr != FR_OK) {
     DPRINTF("http_server: upload f_close failed (%d)\n", (int)close_fr);
-    if (c->upload_abs[0] != '\0') {
-      f_unlink(c->upload_abs);
-    }
-    write_error(c, 500, "Internal Server Error", "disk_error",
-                "f_close failed; partial upload removed");
+    write_fs_error(c, close_fr,
+                   upload_discard(c)
+                       ? "f_close failed; partial upload removed"
+                       : "f_close failed; partial upload left on the card");
     return;
   }
   if (c->upload_to_temp && !upload_replace_target(c)) return;
   uint32_t size = c->upload_received;
+  // Both have to stay well under the watchdog's 8 s.
+  DPRINTF("http_server: upload of %lu bytes, slowest write %lu ms, end %lu ms\n",
+          (unsigned long)size, (unsigned long)(c->upload_longest_us / 1000u),
+          (unsigned long)((time_us_32() - start_us) / 1000u));
   char body[HTTP_ONE_PATH_BODY_BYTES];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"path\":\"%s\",\"size\":%lu}\n",
@@ -4364,7 +4416,7 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
   }
   if (c->content_length > HTTP_MAX_UPLOAD_BYTES) {
     write_error(c, 413, "Payload Too Large", "payload_too_large",
-                "Body exceeds 4 MB cap");
+                "File exceeds the 64 MB upload cap");
     return false;
   }
 
@@ -4470,9 +4522,7 @@ static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
   // the headers.
   if (leftover > 0) {
     if (!upload_drain_pbuf(c, seg, body_off, leftover, &fr)) {
-      // Close + unlink happens in conn_close. Surface the error to
-      // the client first.
-      write_fs_error(c, fr, "f_write failed");
+      write_upload_error(c, fr);
       return false;
     }
     c->upload_received = (uint32_t)leftover;
@@ -5090,6 +5140,16 @@ static void write_fs_error(http_conn_t *c, FRESULT fr, const char *message) {
     return;
   }
   write_error(c, 500, "Internal Server Error", "disk_error", message);
+}
+
+// An upload's f_write came up short. FatFs reports a full card as FR_OK with
+// fewer bytes written than asked.
+static void write_upload_error(http_conn_t *c, FRESULT fr) {
+  char message[80];
+  snprintf(message, sizeof(message), "%s; partial upload %s",
+           (fr == FR_OK) ? "The SD card is full" : "f_write failed",
+           upload_discard(c) ? "removed" : "left on the card");
+  write_fs_error(c, fr, message);
 }
 
 static void write_405(http_conn_t *c, const char *allow) {
