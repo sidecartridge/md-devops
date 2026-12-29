@@ -1946,6 +1946,14 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
   // as _v_bas_ad at $44E). The mismatch flag fires only when the
   // silicon reading is recognisable AND it disagrees with what TOS
   // reports.
+  //
+  // The MMU has one value for a second bank of 128 KB and for no second
+  // bank, and the ST sends it as 128 KB. When TOS's RAM ends where the first
+  // bank does, there is no second one: a 512 KB ST sends 640, a 2 MB one 2176.
+  if ((totalRamKb == 512 + 128 || totalRamKb == 2048 + 128) &&
+      phystop == ((totalRamKb - 128) << 10)) {
+    totalRamKb -= 128;
+  }
   gemdrivePhystop = phystop;
   gemdriveScreenmem = screenBase;
   gemdriveMachine = machine;
