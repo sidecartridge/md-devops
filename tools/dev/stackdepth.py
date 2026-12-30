@@ -22,7 +22,9 @@ frames = {}        # title -> bytes
 defs_by_name = collections.defaultdict(list)
 edges = collections.defaultdict(set)
 indirect = collections.defaultdict(int)
-for root, _, files in os.walk(bdir):
+for root, dirs, files in os.walk(bdir):
+    # CMake's compiler test programs have a main() of their own.
+    dirs[:] = [d for d in dirs if not d.startswith('CompilerId')]
     for fn in files:
         if not fn.endswith('.ci'):
             continue
@@ -30,7 +32,9 @@ for root, _, files in os.walk(bdir):
         for t, label in node_re.findall(txt):
             m = re.search(r'\\n(\d+) bytes', label)
             if m:
-                frames[t] = int(m.group(1))
+                # A source compiled for two targets has two sizes: keep the largest,
+                # so the figure is never too low, whatever order the files come in.
+                frames[t] = max(frames.get(t, 0), int(m.group(1)))
                 name = t.split(':')[-1]
                 defs_by_name[name].append(t)
         for s, t in edge_re.findall(txt):
