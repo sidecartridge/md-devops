@@ -239,7 +239,10 @@ int main(void) {
    * first instruction and the opcode of the second. */
   static const unsigned char fix2[6] = {0, 0, 0, 2, 0, 0};
   /* A table that never ends: the first fixup at 2, then one every 4 bytes. */
-  static const unsigned char fixcut[8] = {0, 0, 0, 2, 4, 4, 4, 4};
+  /* The fixups land at 64 and up, past the table (10 to 17): over the table
+   * they changed it, and at an address ending in $FC its last byte became the
+   * end mark. */
+  static const unsigned char fixcut[8] = {0, 0, 0, 64, 4, 4, 4, 4};
   /* A first fixup at -16: 16 bytes below the text, in the basepage. */
   static const unsigned char fixlow[5] = {0xFF, 0xFF, 0xFF, 0xF0, 0};
   long freeBefore, r;
