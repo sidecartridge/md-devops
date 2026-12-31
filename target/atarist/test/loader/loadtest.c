@@ -40,7 +40,7 @@
 
 #include <mint/osbind.h>
 
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 
 static int failures;
 static char report[2048];
@@ -49,7 +49,7 @@ static int reportLen;
 static void out(const char *s) {
   const char *p;
   for (p = s; *p && reportLen < (int)sizeof(report); p++) report[reportLen++] = *p;
-  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*p);
+  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * (unsigned char)*p);
   for (p = s; *p; p++) {
     if (*p == '\n') (void)Cconout('\r');
     (void)Cconout(*p);

@@ -6,8 +6,8 @@
  * public ABI. Writes "Hello, world!\n" through the ROM3
  * debug-capture window of the cartridge.
  *
- * ABI contract: any read in $FBFF00..$FBFFFF latches
- * the low byte (A7..A0 of the effective address) into the RP-side
+ * ABI contract: any read in $FBFC00..$FBFDFF latches
+ * a byte (A8..A1 of the effective address) into the RP-side
  * debug ring. The 8-bit read result is undefined — debug
  * consumers MUST discard it.
  *
@@ -35,19 +35,18 @@
 
 #include <mint/osbind.h>
 
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 
 /* Emit one byte through the debug window.
  *
- * Encoding: the address bus carries the byte on A7..A0 (the low
- * 8 bits of the effective address). The discriminator on the RP
- * side is "high byte == 0xFF" — i.e. address $FBFFxx where xx is
- * the byte being emitted. So debug_putc(c) reads at
- * DEBUG_BASE_ADDR + c, which generates the cartridge cycle the
+ * Encoding: the address bus carries the byte on A8..A1, so the
+ * address is always even: a Mega STE with its cache on and a 68030
+ * read whole words, and A0 is lost. So debug_putc(c) reads at
+ * DEBUG_BASE_ADDR + 2 * c, which generates the cartridge cycle the
  * RP-side PIO captures. The 8-bit read result is undefined and
  * discarded. */
 static void debug_putc(unsigned char c) {
-  (void)*(volatile char *)(DEBUG_BASE_ADDR + c);
+  (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * c);
 }
 
 static void debug_puts(const char *s) {

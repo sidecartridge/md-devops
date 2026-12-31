@@ -27,8 +27,8 @@
 #define ROM4_MAGIC 0x52344131UL /* 'R4A1' */
 #define SHOW_BYTES 32
 
-/* Any read of $FBFF00 + c sends byte c to the debug stream. */
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+/* Any read of $FBFC00 + 2 * c sends byte c to the debug stream. */
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 
 /* _hz_200 counts 200 a second whatever the screen's refresh rate. */
 #define HZ200_ADDR 0x4BAL
@@ -39,7 +39,7 @@ static long read_hz200(void) { return *(volatile long *)HZ200_ADDR; }
 
 static void debug_puts(const char *s) {
   while (*s) {
-    (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*s++);
+    (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * (unsigned char)*s++);
   }
 }
 

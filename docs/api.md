@@ -1255,19 +1255,23 @@ bad size), `400 ram_overflow`, `409 runner_inactive`,
 A high-bandwidth, zero-CPU-overhead path the Atari ST (and any
 TOS / PRG it runs) can use to stream diagnostic bytes back to a
 workstation. The capture rides on the existing ROM3 protocol
-pipeline: every read in `$FBFF00..$FBFFFF` is filtered on the
-RP side, and the byte (`address & 0xFF`) is appended to a small
+pipeline: every read in `$FBFC00..$FBFDFF` is filtered on the
+RP side, and the byte (`(address >> 1) & 0xFF`) is appended to a small
 ring drained by HTTP and / or USB CDC consumers.
 
 **m68k emit form (the public ABI)**:
 
 ```c
-#define DEBUG_BASE 0xFBFF00UL
-(void)*(volatile char *)(DEBUG_BASE + c);   // emit byte c
+#define DEBUG_BASE 0xFBFC00UL
+(void)*(volatile char *)(DEBUG_BASE + 2 * c);   // emit byte c
 ```
 
 One cartridge cycle per byte. The 8-bit read result is undefined
 and MUST be discarded.
+
+The older form, `0xFBFF00 + c`, is still captured (firmware before
+v1.2.1 knows only that one), but bit 0 of every byte is lost on a
+Mega STE with its cache on and on a 68030.
 
 The capture is gated on the firmware-mode flag — it goes live
 the moment the user picks `[U]` or `[G]` in the setup

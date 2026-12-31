@@ -20,7 +20,7 @@
 
 #include <mint/osbind.h>
 
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 #define FILE_SIZE 98304L /* 96 KB */
 #define CHUNK 8192L
 #define PASSES 10
@@ -33,7 +33,7 @@ static unsigned char pat(long i, int pass) {
 
 static void out(const char *s) {
   const char *p;
-  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*p);
+  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * (unsigned char)*p);
   for (p = s; *p; p++) {
     if (*p == '\n') (void)Cconout('\r');
     (void)Cconout(*p);

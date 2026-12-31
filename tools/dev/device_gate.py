@@ -48,6 +48,8 @@ PROGS = {
     "conterm": TEST / "conterm/dist/CONTERM.TOS",
     "iostress": TEST / "io-stress/dist/IOSTRESS.TOS",
     "holdopen": TEST / "hold-open/dist/HOLDOPEN.TOS",
+    "mstespd": TEST / "mste-speed/dist/MSTESPD.TOS",
+    "dbgbytes": TEST / "debug-bytes/dist/DBGBYTES.TOS",
 }
 
 
@@ -173,6 +175,8 @@ class Gate:
                            "--run-timeout", "900")
         self.check(mode, "Runner soak", "--check", "soak",
                    "--soak-cycles", "4" if self.args.quick else "20")
+        if self.machine().get("machine") == "megaste":
+            self.check(mode, "Mega STE cache", "--check", "cache")
         # Last: it resets the ST.
         self.check(mode, "reset, then run", "--check", "reset-run", "--run", str(PROGS["gdtest"]))
 

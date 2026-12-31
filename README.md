@@ -51,7 +51,7 @@ HTTP-management surface stitched on top.
   its TOS version, date, country and RAM, as the ST told the cartridge at
   boot.
 - **Fast debug traces** — single-cartridge-cycle byte emit from
-  m68k (`*(volatile char *)(0xFBFF00 + c)`), captured RP-side and
+  m68k (`*(volatile char *)(0xFBFC00 + 2 * c)`), captured RP-side and
   streamed to either an HTTP `tail -f` endpoint or USB CDC. No
   framing, no overhead, byte-exact.
 - **rom4 area** — 1 KB of the cartridge window that the
@@ -1056,9 +1056,14 @@ The firmware exposes a lightweight debug-byte capture surface
 that the Atari ST (and any TOS / PRG it runs) can write to with
 a single cartridge cycle per byte, and that workstations can
 consume over either HTTP or USB. Public m68k ABI: every read in
-`$FBFF00..$FBFFFF` latches the low address byte (A7..A0) into
+`$FBFC00..$FBFDFF` latches address lines A8..A1 as one byte into
 the debug ring; the 8-bit data result is undefined and MUST be
 discarded.
+
+> **Programs written before v1.2.1** read at `$FBFF00 + c`. That
+> still works, but on a Mega STE with its cache on, and on a 68030,
+> the lowest bit of every byte is lost (`A` arrives as `@`). The
+> form below works on every machine, and needs v1.2.1 or later.
 
 > **Power-up ordering when debugging via USB.** If the Pico is
 > powered through its own USB cable (e.g. plugged into your
@@ -1086,15 +1091,15 @@ discarded.
 **Emit one byte, C**:
 
 ```c
-#define DEBUG_BASE 0xFBFF00UL
-(void)*(volatile char *)(DEBUG_BASE + c);   // emit byte c
+#define DEBUG_BASE 0xFBFC00UL
+(void)*(volatile char *)(DEBUG_BASE + 2 * c);   // emit byte c
 ```
 
 **Emit one byte, m68k assembly** (Motorola syntax — `vasm` /
 `stcmd`):
 
 ```asm
-DEBUG_BASE  equ $FBFF00
+DEBUG_BASE  equ $FBFC00
 
 ; In:  d0.b = byte to emit
 ; Out: -
@@ -1102,16 +1107,17 @@ DEBUG_BASE  equ $FBFF00
             lea     DEBUG_BASE,a0
             moveq   #0,d1              ; zero-extend the byte → d1.w
             move.b  d0,d1
+            add.w   d1,d1              ; 2 * c
             tst.b   (a0,d1.w)          ; emit; read result discarded
 ```
 
 **Dump a NUL-terminated string, C**:
 
 ```c
-#define DEBUG_BASE 0xFBFF00UL
+#define DEBUG_BASE 0xFBFC00UL
 
 static void debug_putc(unsigned char c) {
-  (void)*(volatile char *)(DEBUG_BASE + c);
+  (void)*(volatile char *)(DEBUG_BASE + 2 * c);
 }
 static void debug_puts(const char *s) {
   while (*s) debug_putc((unsigned char)*s++);
@@ -1123,7 +1129,7 @@ debug_puts("Hello, world!\n");
 **Dump a NUL-terminated string, m68k assembly**:
 
 ```asm
-DEBUG_BASE  equ $FBFF00
+DEBUG_BASE  equ $FBFC00
 
 ; In:  a1 = pointer to NUL-terminated string
 ; Trashes: d0, a0
@@ -1132,6 +1138,7 @@ debug_puts:
 .loop:      moveq   #0,d0              ; zero-extend so d0.w is clean
             move.b  (a1)+,d0           ; load byte; sets Z if NUL
             beq.s   .done
+            add.w   d0,d0              ; 2 * c
             tst.b   (a0,d0.w)          ; emit
             bra.s   .loop
 .done:      rts
@@ -1182,7 +1189,7 @@ Hello, world!
 ```
 
 Long-poll over HTTP (chunked transfer encoding); the bytes
-the m68k emits to `$FBFF00..$FBFFFF` arrive on stdout as if
+the m68k emits to `$FBFC00..$FBFDFF` arrive on stdout as if
 they came off a serial port. Runs until you Ctrl-C, the
 device reboots, or the network drops. No USB cable required —
 this is the path you want when running across the room or

@@ -22,7 +22,7 @@ reachable from this computer and checks, in order:
              firmware again
 
 It saves a screenshot of the ST's screen at the end of each machine's run
-(screen.png) and what programs sent on the debug channel ($FBFF00 + byte)
+(screen.png) and what programs sent on the debug channel ($FBFC00 + 2 * byte)
 (debug.txt), and prints PASS or FAIL per machine; the exit code is 1 if any
 machine failed. A PASS only says the milestones were reached: what a program
 shows on the screen still needs someone to look at the screenshot.
