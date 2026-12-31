@@ -2358,6 +2358,8 @@ void emul_start() {
 
 #if PICO_CYW43_ARCH_POLL
     network_safePoll();
+    // Before the wait below, which would slow an upload down.
+    http_server_resumeUploads();
     // Notice a link that has gone away and rejoin. Non-blocking, and the only
     // thing that catches an association lost without a callback.
     network_superviseLink();

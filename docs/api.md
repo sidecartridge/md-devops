@@ -466,8 +466,10 @@ once the whole body is on the card; the ST can see the temporary file
 while the upload runs. If the client closes the connection before
 `Content-Length` bytes arrive — or FatFs returns an error mid-write —
 the partially-written file is deleted, and a file being overwritten is left
-as it was. If the card fails so badly that the file cannot be deleted, a
-`disk_error`'s message says that it was left on the card.
+as it was. Restarting the device during an upload, with SELECT for instance,
+leaves the partial or temporary file on the card. If the card fails so badly
+that the file cannot be deleted, a `disk_error`'s message says that it was left
+on the card.
 
 **`curl`**:
 ```sh

@@ -12,6 +12,9 @@ Fixes for what users reported after v1.2.0.
   for each file, too little for a game with large data files. Reported by
   [@theimann](https://github.com/theimann) (#56). What `runner adv load` puts
   in the ST's memory stays at 4 MB.
+- **The ST keeps working while a file is sent.** During a long upload to the
+  GEMDRIVE folder, a program's disk calls could fail, and after a reset of the
+  ST the Runner did not come back until the upload ended.
 - **Debug text arrives intact on a Mega STE with its cache on.** Letters came
   out changed (`A` as `@`). Found and measured by
   [@theimann](https://github.com/theimann) (#55). A program has to send in the

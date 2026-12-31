@@ -192,6 +192,7 @@ typedef struct http_conn {
   bool upload_was_overwrite;       // true -> reply 200, false -> 201 Created
   bool upload_to_temp;             // upload_abs is the temporary file
   uint32_t upload_received;        // bytes already written to file
+  uint16_t upload_held;            // received, room not yet given back
   uint32_t upload_longest_us;      // slowest f_write, for the debug trace
   char upload_norm[HTTP_PATH_BUF_BYTES];      // for response Location: /api/v1/gemdrive/files<rel>
   char upload_abs[HTTP_FAT_PATH_BUF_BYTES];   // file being written; for cleanup f_unlink
@@ -275,6 +276,7 @@ static void stream_listing_drive(http_conn_t *c);
 static err_t __not_in_flash_func(stream_send_chunk)(http_conn_t *c, const char *body,
                                size_t body_len);
 static err_t stream_send_terminator(http_conn_t *c);
+static void http_spinTick(void);
 static bool upload_drain_pbuf(http_conn_t *c, struct pbuf *seg, size_t off,
                               size_t n, FRESULT *fr_out);
 static bool handle_file_upload_init(http_conn_t *c, struct pbuf *seg,
@@ -365,6 +367,9 @@ static bool upload_drain_pbuf(http_conn_t *c, struct pbuf *seg, size_t off,
   while (done < n) {
     size_t chunk = n - done;
     if (chunk > sizeof(c->resp)) chunk = sizeof(c->resp);
+    // A window of data is several writes to the card, and the main loop waits
+    // for all of them: serve the ST's disk calls, and SELECT, in between.
+    http_spinTick();
     pbuf_copy_partial(seg, c->resp, (u16_t)chunk, (u16_t)(off + done));
     UINT written = 0;
     // Extending a multi-megabyte file makes FatFs walk the cluster chain, so
@@ -395,6 +400,8 @@ static bool upload_drain_pbuf(http_conn_t *c, struct pbuf *seg, size_t off,
 // and nothing else runs meanwhile, so each turn of those loops has to feed the
 // watchdog, drain the cartridge ring the ST is waiting on, poll SELECT so the
 // button still resets the device, and push queued console bytes out of USB.
+// An upload owes the same between its writes (upload_drain_pbuf). It runs inside
+// an lwIP callback: nothing here may use the network.
 static void http_spinTick(void) {
   health_feed();
   health_setPhase(HEALTH_PHASE_HTTP_WAIT);
@@ -492,6 +499,9 @@ static void conn_close(http_conn_t *c) {
     // tcp_close only fails on a NULL pcb in this lwIP (ERR_MEM is deferred
     // through TF_CLOSEPEND), so the abort is unreachable today -- but if it
     // ever runs, the callback we are inside has to return ERR_ABRT.
+    // With room not given back, lwIP takes the data for unread and sends a
+    // reset, which can cost the client the answer.
+    if (c->upload_held > 0) tcp_recved(pcb, c->upload_held);
     err_t err = tcp_close(pcb);
     if (err != ERR_OK) {
       tcp_abort(pcb);
@@ -549,8 +559,12 @@ static err_t __not_in_flash_func(srv_recv_cb)(void *arg, struct tcp_pcb *pcb, st
   // Account for the segment here, once. A response writer can close the
   // connection (a failed write, a FatFs error, a Runner timeout), and
   // tcp_recved() on a closed pcb touches one lwIP has already purged and
-  // queued to be freed.
-  tcp_recved(pcb, p->tot_len);
+  // queued to be freed. An upload's room is given back from the main loop.
+  if (c->state == HC_STREAM_UPLOAD) {
+    c->upload_held = (uint16_t)(c->upload_held + p->tot_len);
+  } else {
+    tcp_recved(pcb, p->tot_len);
+  }
 
   if (c->state == HC_READ_HEADERS) {
     // Only the headers go into c->hdr. Body bytes that shared this
@@ -2883,6 +2897,22 @@ void http_server_driveStreams(void) {
       stream_debug_drive(c);
       // Outside an lwIP callback nobody returns ERR_ABRT for us.
       (void)conn_takeAborted();
+    }
+  }
+}
+
+// The radio's driver goes on for as long as packets keep coming, and an upload
+// is written to the card inside that loop. Given back there, the room kept the
+// packets coming, and the main loop away until the upload ended: no Runner
+// after an ST reset, no Wi-Fi rejoin, no timers. Given back here, the driver
+// runs out of packets after one window.
+void http_server_resumeUploads(void) {
+  for (size_t i = 0; i < HTTP_SERVER_MAX_CONNECTIONS; i++) {
+    http_conn_t *c = &g_conns[i];
+    if (c->pcb != NULL && c->upload_held > 0) {
+      uint16_t held = c->upload_held;
+      c->upload_held = 0;
+      tcp_recved(c->pcb, held);
     }
   }
 }
