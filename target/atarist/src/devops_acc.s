@@ -370,6 +370,8 @@ do_cd:
 ; the cartridge, and cache_back turns it on again if it was; a program the
 ; accessory starts runs between the two. The RP says which machine this
 ; is, from the boot: no other has the register.
+; On a 68030 the same pair does what cartridge_guard (sidecart_functions.s)
+; does inside the senders of the other modules, which run in supervisor mode.
 ; The Runner's interrupt hook sends commands of its own from the
 ; interrupt, with the token a report takes from the same seed. One sent in
 ; the middle of a report cut it short and was answered in its place. While
@@ -415,6 +417,17 @@ cache_off_super:
 	move.b	MEGASTE_SPEED_CACHE_REG.w, cache_setting
 	bclr	#0, MEGASTE_SPEED_CACHE_REG.w
 .no_register:
+	move.l	d7, -(sp)
+	bsr	cpu_type
+	cmp.w	#30, d7
+	bne.s	.no_guard
+	lea	guard_saved, a0
+	dc.w	$f010, $0a00			; pmove tt0, (a0)
+	lea	guard_tt0, a0
+	dc.w	$f010, $0800			; pmove (a0), tt0
+	st	guard_set
+.no_guard:
+	move.l	(sp)+, d7
 	rts
 
 cache_back_super:
@@ -422,6 +435,15 @@ cache_back_super:
 	beq.s	.was_off
 	bset	#0, MEGASTE_SPEED_CACHE_REG.w
 .was_off:
+	tst.b	guard_set
+	beq.s	.not_set
+	clr.b	guard_set
+	lea	guard_saved, a0
+	dc.w	$f010, $0800			; pmove (a0), tt0
+	dc.w	$4e7a, $0002			; movec cacr, d0
+	or.w	#$0800, d0			; the data cache's old copies go
+	dc.w	$4e7b, $0002			; movec d0, cacr
+.not_set:
 	rts
 
 ; Current drive and directory back to the Runner's.
@@ -706,7 +728,10 @@ format_dec:
 .done:
 	rts
 
+guard_tt0:	dc.l	$00008614		; as in cartridge_guard
+
 	; The protocol functions send_sync's bsr lands on.
+NO_SENDER_GUARD	equ 1
 	include	"inc/sidecart_functions.s"
 
 text_ready:
@@ -782,7 +807,9 @@ unacked_cmd:	ds.l	1
 last_cmd:	ds.l	1
 result:		ds.l	1
 cache_setting:	ds.b	1	; the cache register as cache_off found it
+guard_set:	ds.b	1	; TT0 is ours: cache_back puts guard_saved back
 		even
+guard_saved:	ds.l	1
 msg_buf:	ds.w	8
 alert_buf:	ds.b	160
 desk_xywh:	ds.w	4

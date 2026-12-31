@@ -235,6 +235,7 @@ check_keys			macro
 					endm
 
 check_commands		macro
+					bsr clear_caches		; the sentinel itself, not an old copy
 					move.l CMD_MAGIC_SENTINEL_ADDR, d6	; Store in the D6 register the remote command value
 					cmp.l #CMD_TERMINAL, d6		; Check if the command is a terminal command
 					bne.s .\@check_reset
@@ -459,6 +460,7 @@ tsr_function:
 ; Runner runs in place from cartridge ROM, so a cross-module BSR
 ; back into main.o resolves fine.
     xdef send_sync_command_to_sidecart
+NO_WRITE_SENDER equ 1
     include "inc/sidecart_functions.s"
 
 

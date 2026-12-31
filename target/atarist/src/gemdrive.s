@@ -986,7 +986,7 @@ gemdrive_trap:
 .Fread_core_eof:
 	move.l	d6, d0
 .Fread_core_done:
-	bsr	clear_icache_after_copy		; what was read may be code: a program's load too
+	bsr	clear_caches		; what was read may be code: a program's load too
 	rts
 
 ; ====================================================================

@@ -393,6 +393,7 @@ runner_poll_loop:
 	; below). The foreground RUNNER_CMD_RESET dispatch was retired
 	; in because the VBL path also escapes wedged
 	; programs that the foreground poll can't reach.
+	bsr	clear_caches
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d6
 	cmp.l	#RUNNER_CMD_EXECUTE, d6
 	beq	runner_execute
@@ -564,6 +565,7 @@ runner_load:
 	; sentinel is observed cleared. The wait_clear spin guarantees
 	; we never re-enter the handler with stale dispatch state.
 .wait_clear_load:
+	bsr	clear_caches
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d6
 	cmp.l	#RUNNER_CMD_LOAD, d6
 	beq.s	.wait_clear_load
@@ -640,6 +642,7 @@ runner_exec:
 	; works against the same basepage; the explicit
 	; RUNNER_CMD_UNLOAD path below is what releases the memory.
 .wait_clear_exec:
+	bsr	clear_caches
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d6
 	cmp.l	#RUNNER_CMD_EXEC, d6
 	beq.s	.wait_clear_exec
@@ -706,6 +709,7 @@ runner_unload:
 	bsr	runner_report
 
 .wait_clear_unload:
+	bsr	clear_caches
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d6
 	cmp.l	#RUNNER_CMD_UNLOAD, d6
 	beq.s	.wait_clear_unload
@@ -983,6 +987,7 @@ adv_hook_handler:
 	lea	adv_cache_off(pc), a0
 	st	(a0)
 .adv_read:
+	bsr	clear_caches
 	move.l	CMD_MAGIC_SENTINEL_ADDR, d0
 	move.l	d0, d1
 	andi.l	#$FFFFFF00, d1
