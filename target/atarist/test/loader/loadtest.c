@@ -28,6 +28,9 @@
  *              TOS 1.04, 2.06, 4.04 and EmuTOS refuse it (EPLFMT)
  *   too-big    a program whose BSS does not fit in memory is refused with
  *              ENSMEM (-39), not loaded over the system
+ *   st-ram     a program whose flags do not ask for TT RAM is loaded in ST RAM,
+ *              where the screen and the DMA can reach it (a TT, or a Falcon
+ *              with an accelerator, may have both)
  *   no-memory  with all free memory taken, Pexec answers ENSMEM (-39)
  *   mem-kept   after all that, the largest free block is what it was
  *
@@ -122,6 +125,28 @@ static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
       Fwrite((short)fd, i, pad);
     }
   }
+  Fclose((short)fd);
+  return 1;
+}
+
+/* A program that ends with $42 plus the top byte of the address it runs at,
+ * which is 0 in ST RAM: lea *(pc),a0; move.l a0,d0; swap d0; lsr.w #8,d0;
+ * add.w #$42,d0; move.w d0,-(sp); move.w #$4C,-(sp); trap #1. */
+static int make_where(const char *name) {
+  static const unsigned char code[22] = {
+      0x41, 0xFA, 0xFF, 0xFE, 0x20, 0x08, 0x48, 0x40, 0xE0, 0x48, 0xD0,
+      0x7C, 0x00, 0x42, 0x3F, 0x00, 0x3F, 0x3C, 0x00, 0x4C, 0x4E, 0x41};
+  unsigned char h[28];
+  long fd, i;
+  for (i = 0; i < 28; i++) h[i] = 0;
+  be16(h, 0x601A);
+  be32(h + 2, sizeof(code));
+  fd = Fcreate(name, 0);
+  if (fd < 0) return 0;
+  Fwrite((short)fd, 28, h);
+  Fwrite((short)fd, sizeof(code), (void *)code);
+  for (i = 0; i < 4; i++) h[i] = 0; /* no fixups */
+  Fwrite((short)fd, 4, h);
   Fclose((short)fd);
   return 1;
 }
@@ -234,7 +259,7 @@ int main(void) {
       !make_big("LT7.PRG", 90000L, 0, 0, 4) ||
       !make_big("LT8.PRG", 0, 70000L, 0, 4) ||
       !make_big("LT9.PRG", 1000L, 0, 70000L, 4) ||
-      !make_big("LTA.PRG", 1000L, 0, 0, 200000L)) {
+      !make_big("LTA.PRG", 1000L, 0, 0, 200000L) || !make_where("LTC.PRG")) {
     out("FAIL cannot write the test programs\n");
     return 99;
   }
@@ -261,11 +286,19 @@ int main(void) {
   check("fix-low", r < 0, "returned", r);
   r = run("LT4.PRG");
   check("too-big", r == -39, "returned", r);
+  r = run("LTC.PRG");
+  check("st-ram", r == 0x42, "returned", r);
   {
-    long all = (long)Malloc(-1);
-    void *block = (void *)Malloc(all);
+    /* Every block, not only the largest: with TT RAM that one is there, and
+     * the ST RAM was left for the program. */
+    static void *blocks[32];
+    short n = 0;
+    long size;
+    while (n < 32 && (size = (long)Malloc(-1)) > 0 &&
+           (blocks[n] = (void *)Malloc(size)) != 0)
+      n++;
     r = run("LT1.PRG");
-    if (block != 0) Mfree(block);
+    while (n > 0) Mfree(blocks[--n]);
     check("no-memory", r == -39, "returned", r);
   }
   r = (long)Malloc(-1);
@@ -282,6 +315,7 @@ int main(void) {
   Fdelete("LT9.PRG");
   Fdelete("LTA.PRG");
   Fdelete("LTB.PRG");
+  Fdelete("LTC.PRG");
   out("LOADTEST: ");
   outnum(failures);
   out(" failed\n");

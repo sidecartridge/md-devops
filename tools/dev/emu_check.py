@@ -341,7 +341,8 @@ class Run:
                         "Runner: accessory HELLO", 120)):
                     self.run_programs()
             return self.reset()
-        if not self.record("runner", self.wait_log("Runner: HELLO", 120)):
+        # With TT RAM on a busy computer it took 109 s.
+        if not self.record("runner", self.wait_log("Runner: HELLO", 240)):
             return
         self.run_programs()
         self.reset()
