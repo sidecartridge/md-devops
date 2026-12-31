@@ -5,19 +5,22 @@
  * Copyright: 2026 - GOODDATA LABS SL
  * Description: Fast debug-byte capture — public API.
  *
- * Debug-byte ABI (m68k side, public): any read in the 256-byte
- * window $FBFF00..$FBFFFF latches the byte (A7..A0 of the
+ * Debug-byte ABI (m68k side, public): any read in the 512-byte
+ * window $FBFC00..$FBFDFF latches the byte (A8..A1 of the
  * effective address) into the RP-side debug ring. Encoding:
  *
- *     #define DEBUG_BASE 0xFBFF00UL
- *     (void)*(volatile char *)(DEBUG_BASE + c);   // emit byte c
+ *     #define DEBUG_BASE 0xFBFC00UL
+ *     (void)*(volatile char *)(DEBUG_BASE + 2 * c);  // emit byte c
+ *
+ * The older form, a read at $FBFF00 + c, still works, but bit 0 of
+ * c is lost on a Mega STE with its cache on and on a 68030.
  *
  * Internally this rides on the existing ROM3 commemul capture
  * pipeline. The chandler ingest callback runs two consumers in
  * parallel on every 16-bit captured sample:
  *   1. The existing TPROTOCOL frame parser.
- *   2. This module's filter — `(sample & 0xFF00) == 0xFF00`
- *      AND firmware-mode is committed → emit `(sample & 0xFF)`.
+ *   2. This module's filter — a sample in either window, between
+ *      command frames, AND firmware-mode is committed → emit it.
  *
  * Pre-firmware-mode emits are dropped at the handler so menu-mode
  * activity doesn't pollute the diagnostic stream.
@@ -101,8 +104,8 @@ void debugcap_cursor_skipToNow(debugcap_cursor_t *cur);
 
 /**
  * @brief Append one debug byte to the ring. Called by the
- *        chandler ingest filter on every captured sample whose
- *        high byte is 0xFF (and only when firmware mode is
+ *        chandler ingest filter on every captured sample in one
+ *        of the two debug windows (and only when firmware mode is
  *        active). Cheap — single producer-side cursor advance,
  *        no locking.
  *

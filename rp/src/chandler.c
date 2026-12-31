@@ -240,24 +240,27 @@ static inline void __not_in_flash_func(chandler_consume_rom3_sample)(
     chandlerQuietUs += quiet;
     if (quiet > chandlerMaxQuietUs) chandlerMaxQuietUs = quiet;
   }
-  // Consumer 2: debug-byte filter. External programs
-  // emit one byte per cartridge cycle by reading at $FBFF00 + c
-  // (where c is the byte). The captured value's high byte is then
-  // 0xFF, low byte is c. A command frame's own words reach this
-  // point too, and any of them whose m68k value has $7F in its high
-  // byte looks like a debug byte here (a file written through
+  // Consumer 2: debug-byte filter. External programs emit one byte
+  // c per cartridge cycle, by reading at $FBFC00 + 2 * c (bit 0 of
+  // the address says nothing: a Mega STE with its cache on and a
+  // 68030 read whole words, and it always arrives as 0), or in the
+  // older form, $FBFF00 + c, which loses bit 0 of c there. A command
+  // frame's own words reach this point too, and any of them whose
+  // m68k value has $7C, $7D or $7F in its high byte looks like a
+  // debug byte here (a file written through
   // GEMDRIVE leaked one stray byte per 256 of a $7F-rich pattern),
   // so a sample is only a debug byte while the parser is between
   // frames: waiting for a header, or past its resync gap.
   // Pre-firmware-mode emits get dropped at the handler so menu-mode
   // activity never pollutes the diagnostic stream.
-  if ((sample & 0xFF00u) == 0xFF00u) {
+  const bool evenForm = (sample & 0xFE00u) == 0xFC00u;
+  if (evenForm || (sample & 0xFF00u) == 0xFF00u) {
     bool betweenFrames =
         (tprotocol_nextTPstep == HEADER_DETECTION) ||
         ((uint32_t)(timer_hw->timerawl - tprotocol_last_header_found) >
          PROTOCOL_READ_RESTART_MICROSECONDS);
     if (betweenFrames && emul_isFirmwareMode()) {
-      debugcap_emit((uint8_t)(sample & 0xFFu));
+      debugcap_emit((uint8_t)(evenForm ? sample >> 1 : sample));
     }
   }
 

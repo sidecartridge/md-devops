@@ -6,7 +6,7 @@
  * files in the current folder, checks what GEMDOS gives back, deletes them,
  * and exits with the number of failed checks, which the Runner reports
  * (sidecart.py runner status: "exit=N"). Each check prints one line on the
- * screen and on the debug channel ($FBFF00 + byte), and the whole report is
+ * screen and on the debug channel ($FBFC00 + 2 * byte), and the whole report is
  * also left in GDTEST.LOG in the same folder, written last, so it survives
  * a crash on the way out:
  *
@@ -55,7 +55,7 @@
 
 #include <mint/osbind.h>
 
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 #define PAT_SIZE 20000L
 #define ODD_SIZE 4097L
 #define BUF_SIZE 8192
@@ -71,7 +71,7 @@ static unsigned char pat(long i) { return (unsigned char)(i * 7 + 3); }
 static void out(const char *s) {
   const char *p;
   for (p = s; *p && reportLen < (int)sizeof(report); p++) report[reportLen++] = *p;
-  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*p);
+  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * (unsigned char)*p);
   for (p = s; *p; p++) {
     if (*p == '\n') (void)Cconout('\r');
     (void)Cconout(*p);

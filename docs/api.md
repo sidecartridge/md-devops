@@ -466,8 +466,10 @@ once the whole body is on the card; the ST can see the temporary file
 while the upload runs. If the client closes the connection before
 `Content-Length` bytes arrive — or FatFs returns an error mid-write —
 the partially-written file is deleted, and a file being overwritten is left
-as it was. If the card fails so badly that the file cannot be deleted, a
-`disk_error`'s message says that it was left on the card.
+as it was. Restarting the device during an upload, with SELECT for instance,
+leaves the partial or temporary file on the card. If the card fails so badly
+that the file cannot be deleted, a `disk_error`'s message says that it was left
+on the card.
 
 **`curl`**:
 ```sh
@@ -1255,19 +1257,23 @@ bad size), `400 ram_overflow`, `409 runner_inactive`,
 A high-bandwidth, zero-CPU-overhead path the Atari ST (and any
 TOS / PRG it runs) can use to stream diagnostic bytes back to a
 workstation. The capture rides on the existing ROM3 protocol
-pipeline: every read in `$FBFF00..$FBFFFF` is filtered on the
-RP side, and the byte (`address & 0xFF`) is appended to a small
+pipeline: every read in `$FBFC00..$FBFDFF` is filtered on the
+RP side, and the byte (`(address >> 1) & 0xFF`) is appended to a small
 ring drained by HTTP and / or USB CDC consumers.
 
 **m68k emit form (the public ABI)**:
 
 ```c
-#define DEBUG_BASE 0xFBFF00UL
-(void)*(volatile char *)(DEBUG_BASE + c);   // emit byte c
+#define DEBUG_BASE 0xFBFC00UL
+(void)*(volatile char *)(DEBUG_BASE + 2 * c);   // emit byte c
 ```
 
 One cartridge cycle per byte. The 8-bit read result is undefined
 and MUST be discarded.
+
+The older form, `0xFBFF00 + c`, is still captured (firmware before
+v1.2.1 knows only that one), but bit 0 of every byte is lost on a
+Mega STE with its cache on and on a 68030.
 
 The capture is gated on the firmware-mode flag — it goes live
 the moment the user picks `[U]` or `[G]` in the setup

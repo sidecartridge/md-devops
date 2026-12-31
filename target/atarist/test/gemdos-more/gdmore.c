@@ -6,7 +6,7 @@
  * Run it from the GEMDRIVE folder through the Runner, as GDTEST.TOS. It
  * writes its own files and folders in the current folder, deletes them, and
  * exits with the number of failed checks. Each check prints one line on the
- * screen and on the debug channel ($FBFF00 + byte), and the report is left in
+ * screen and on the debug channel ($FBFC00 + 2 * byte), and the report is left in
  * GDMORE.LOG:
  *
  *   getpath-abs    Dgetpath after Dsetpath("\GMDIR") answers "\GMDIR"
@@ -35,7 +35,7 @@
 #include <mint/osbind.h>
 #include <mint/ostruct.h>
 
-#define DEBUG_BASE_ADDR 0xFBFF00UL
+#define DEBUG_BASE_ADDR 0xFBFC00UL
 #define HANDLES 8   /* GEMDRIVE's open files at once */
 #define LEFT_OPEN 6
 
@@ -46,7 +46,7 @@ static int reportLen;
 static void out(const char *s) {
   const char *p;
   for (p = s; *p && reportLen < (int)sizeof(report); p++) report[reportLen++] = *p;
-  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + (unsigned char)*p);
+  for (p = s; *p; p++) (void)*(volatile char *)(DEBUG_BASE_ADDR + 2 * (unsigned char)*p);
   for (p = s; *p; p++) {
     if (*p == '\n') (void)Cconout('\r');
     (void)Cconout(*p);

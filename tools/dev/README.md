@@ -175,7 +175,9 @@ listing must answer again, and with the Runner up GDTEST runs. `--check soak` ru
 before and after: it must not shrink. `--check locked` runs `HOLDOPEN.TOS`
 (`target/atarist/test/hold-open`), which keeps `HOLD.TXT` open for about 15 s, and checks that a
 download and a delete of it answer 409 meanwhile and work once it has closed (on the device only:
-EmuMD's card keeps no locks). `GDMORE.TOS` (`target/atarist/test/gemdos-more`) checks `Dgetpath`, `Fdatime` on its handle's
+EmuMD's card keeps no locks). `--check cache`, on a Mega STE, ends programs with the cache left on
+(`MSTESPD.TOS 16`), whose exit codes must arrive, and sends every byte value on the debug channel
+(`DBGBYTES.TOS`, read by its `judge.py`): EmuMD cannot show either. `GDMORE.TOS` (`target/atarist/test/gemdos-more`) checks `Dgetpath`, `Fdatime` on its handle's
 file only, and that what a program leaves open when it ends (files and a search) is closed: its
 `Fdatime` checks need the device's card, which keeps dates. `CONTERM.TOS`
 (`target/atarist/test/conterm`) fails when conterm's
@@ -201,8 +203,8 @@ The release gate's device checks for the machine the cartridge is in, in one com
 mode it brings the device to the setup menu (restarting the RP over the probe when a mode is
 running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, GDMORE,
 LOADTEST, HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
-`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), the Runner soak, then
-reset-then-run. The only
+`runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), the Runner soak, on a
+Mega STE the cache check, then reset-then-run. The only
 thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
 key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
 probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
@@ -223,7 +225,7 @@ tools/dev/mdfw.sh run --no-user-config         # EmuMD's mdfw with this project'
 python3 tools/dev/md_settings.py FLASH --global -o OUT WIFI_MODE=1   # settings in a flash file
 ```
 
-`emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), the Runner
+`emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), an upload, the Runner
 (after the countdown, or from `DEVOPS.ACC` with `--mode g`), programs run through `sidecart.py`
 (`--run PROG[@N]`), `C:\AUTO` (`--auto`), keys on the menu (`--menu-keys n`) and resets, and keeps each run's log, screenshot, debug
 channel and card in `tools/dev/logs/emu/`. Like `smoke.py`, it tests the app itself, so it is the
@@ -249,8 +251,8 @@ tools/dev/check.sh --quick    # the unit tests only, about a minute
 One command and one exit code (the number of steps that failed) for everything that needs no
 device: the CLI's unit tests (`cli/test_sidecart.py`), the firmware's unit tests (`emu/tests`, see
 its README), and the ST test programs in EmuMD: `LOADTEST.TOS` and `GDTEST.TOS` on an ST, an STE and
-a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, the RAM an ST with 512 KB or 2 MB reports, and `IOSTRESS.TOS`
-with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
+a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, the RAM an ST with 512 KB or 2 MB reports, every byte
+value on the debug channel (`DBGBYTES.TOS`), and `IOSTRESS.TOS` with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
 first, so it needs Docker (`stcmd`) and EmuMD's Hatari, and leaves `target_firmware.h` with a new
 build time, as every build does. Like `emu_check.py` and `smoke.py` it is this app's own, not one of
 the portable tools. What it cannot check is the device's own: `smoke.py`.

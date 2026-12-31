@@ -10,7 +10,8 @@
 #                              GDTEST and CONTERM on an ST, an STE and a Mega
 #                              STE under [U] and [G], and LOADTEST and GDTEST
 #                              on TOS 1.00 and 1.02; the RAM of an ST with 512 KB and 2 MB;
-#                              IOSTRESS with a Runner command repeated beside it
+#                              IOSTRESS with a Runner command repeated beside it;
+#                              every byte value on the debug channel (DBGBYTES)
 #
 # 3 rebuilds the cartridge and the test programs first (stcmd, so Docker), and
 # needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about half an
@@ -51,12 +52,26 @@ step() {
 
 emu() { python3 "$DEV/emu_check.py" --no-build --run-timeout 300 "$@"; }
 
+# DBGBYTES sends, and its judge reads what arrived from each machine's capture.
+debug_bytes() {
+  local out bad=0 judged=0 dir
+  out="$(emu --machine all --run target/atarist/test/debug-bytes/dist/DBGBYTES.TOS@0 "$@")" || bad=1
+  echo "$out"
+  for dir in $(echo "$out" | awk '$1 == "PASS" && $3 ~ /logs\/emu\// { print $3 }'); do
+    echo "$dir"
+    python3 target/atarist/test/debug-bytes/judge.py --emulator "$dir/debug.txt" || bad=1
+    judged=$((judged + 1))
+  done
+  [ "$judged" -eq 3 ] || { echo "$judged of 3 machines judged"; bad=1; }
+  return "$bad"
+}
+
 step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
 
 if [ "$quick" -eq 0 ]; then
   # First, so the firmware the next steps build carries this cartridge.
   step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
-  for t in gemdos-io gemdos-more loader io-stress conterm hold-open; do
+  for t in gemdos-io gemdos-more loader io-stress conterm hold-open debug-bytes mste-speed; do
     step "test program: $t" "target/atarist/test/$t/build.sh"
   done
 fi
@@ -77,6 +92,8 @@ if [ "$quick" -eq 0 ]; then
     emu --machine all --run "$L@0" --run "$G@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
   step "ST, STE, Mega STE under [G]" \
     emu --machine all --mode g --run "$L@0" --run "$G@0" --run "$C@0"
+  step "debug bytes under [U]" debug_bytes
+  step "debug bytes under [G]" debug_bytes --mode g
   step "TOS 1.00" emu --machine st100 --run "$L@0" --run "$L@0" --run "$G@0"
   step "TOS 1.02" emu --machine st102 --run "$L@0" --run "$L@0" --run "$G@0"
   step "ST with 512 KB" emu --machine st512

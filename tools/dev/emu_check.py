@@ -12,6 +12,7 @@ reachable from this computer and checks, in order:
   machine    GET /api/v1/system/machine names the machine and the TOS it
              booted, as the TOS image's own OS header says, and its RAM
              agrees with _phystop
+  upload     a file of many TCP windows arrives on the card whole
   runner     the boot countdown has started the Runner on the ST
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
              goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
@@ -22,7 +23,7 @@ reachable from this computer and checks, in order:
              firmware again
 
 It saves a screenshot of the ST's screen at the end of each machine's run
-(screen.png) and what programs sent on the debug channel ($FBFF00 + byte)
+(screen.png) and what programs sent on the debug channel ($FBFC00 + 2 * byte)
 (debug.txt), and prints PASS or FAIL per machine; the exit code is 1 if any
 machine failed. A PASS only says the milestones were reached: what a program
 shows on the screen still needs someone to look at the screenshot.
@@ -47,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -171,6 +173,15 @@ class Run:
             fifo.write(command + "\n")
         time.sleep(0.5)
 
+    def run(self):
+        """check(), with a fault of its own as a failure: the thread would end
+        there, and only what was recorded before would be judged."""
+        try:
+            self.check()
+        except Exception as err:
+            traceback.print_exc()
+            self.record("check", False, repr(err))
+
     def check(self):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
@@ -242,6 +253,7 @@ class Run:
         if not self.record("http", ok, f"port {self.port}"):
             return
         self.check_machine()
+        self.check_upload()
         if self.args.mode == "g":
             # The menu is up once the app loop runs; [G] before the countdown.
             ok = self.wait_log("Start the app loop here", 60)
@@ -322,6 +334,23 @@ class Run:
         self.record(f"{self.args.reset} reset",
                     self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
 
+    def check_upload(self):
+        """The main loop has to let a client send more after each window: an
+        upload of less than one (5,840 bytes) works without it."""
+        data = os.urandom(100_000)
+        copy = self.sd / "devops" / "UPLOADED.BIN"
+        url = f"http://127.0.0.1:{self.port}/api/v1/gemdrive/files/{copy.name}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    url, data, method="PUT"), timeout=15) as reply:
+                detail = f"HTTP {reply.status}"
+        except OSError as err:
+            detail = str(err)
+        ok = (detail == "HTTP 201" and copy.exists()
+              and copy.read_bytes() == data)
+        copy.unlink(missing_ok=True)
+        self.record("upload", ok, f"{len(data)} bytes, {detail}")
+
     def run_programs(self):
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
@@ -364,12 +393,17 @@ class Run:
         stop, argv, calls = threading.Event(), shlex.split(self.args.during), [0, 0]
 
         def loop():
+            fault = ""
             while not stop.is_set():
-                rc, _ = self.cli(*argv)
+                try:
+                    rc, _ = self.cli(*argv)
+                except Exception as err:  # one that never ended, say
+                    fault = f", {err!r}"
+                    break
                 calls[0] += 1
                 calls[1] += rc == 0
-            self.record(f"during: {self.args.during}", calls[0] > 0,
-                        f"{calls[0]} calls, {calls[1]} answered ok")
+            self.record(f"during: {self.args.during}", calls[0] > 0 and not fault,
+                        f"{calls[0]} calls, {calls[1]} answered ok{fault}")
 
         thread = threading.Thread(target=loop, daemon=True)
         thread.start()
@@ -426,7 +460,7 @@ def main():
     machines = list(MACHINES) if args.machine == "all" else [args.machine]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     runs = [Run(m, FIRST_PORT + i, args, stamp) for i, m in enumerate(machines)]
-    threads = [threading.Thread(target=r.check) for r in runs]
+    threads = [threading.Thread(target=r.run) for r in runs]
     for t in threads:
         t.start()
     for t in threads:
