@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2.1 (unreleased)
+## v1.2.1 (2026-12-31)
 
 Fixes for what users reported after v1.2.0.
 

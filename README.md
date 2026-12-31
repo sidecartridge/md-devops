@@ -1383,7 +1383,11 @@ DevOps is written by Diego Parrilla ([SidecarTridge](https://sidecartridge.com))
   [Hatari fork](https://github.com/neilrackett/hatari), on which DevOps's
   emulator checks and unit tests run.
 - **theimann** ([@theimann](https://github.com/theimann)): found and diagnosed
-  GEMDRIVE's `Fseek` (#19), odd-sized read (#21) and long read (#22) bugs.
+  GEMDRIVE's `Fseek` (#19), odd-sized read (#21) and long read (#22) bugs, found
+  and measured the debug bytes changed by a Mega STE's cache (#55), and reported
+  the 4 MB limit on uploads (#56).
+- **darrenbirks** ([@darrenbirks](https://github.com/darrenbirks)): reported the
+  wrong amount of memory on an ST with 512 KB (#57).
 - **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed them on an STE
   with TOS 1.62.
 
