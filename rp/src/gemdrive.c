@@ -1954,6 +1954,10 @@ void __not_in_flash_func(gemdrive_command_cb)(TransmissionProtocol *protocol,
       phystop == ((totalRamKb - 128) << 10)) {
     totalRamKb -= 128;
   }
+  // The register is the ST's. On a TT ($0002xxxx) and a Falcon ($0003xxxx) it
+  // does not give the size (a Falcon with 14 MB read as unknown): the ST RAM is
+  // what TOS says, with nothing to check it against.
+  if ((machine >> 16) == 2 || (machine >> 16) == 3) totalRamKb = phystop >> 10;
   gemdrivePhystop = phystop;
   gemdriveScreenmem = screenBase;
   gemdriveMachine = machine;

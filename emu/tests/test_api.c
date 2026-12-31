@@ -1199,6 +1199,19 @@ static void test_machine(void) {
   CHECK(has(body(), "\"mch\":\"0x00050000\",\"machine\":null"));
   CHECK(has(body(), "\"ram_kb\":null"));
   CHECK(has(body(), "\"tos\":null"));
+
+  /* A Falcon and a TT: the ST's register does not say how much RAM they have
+   * (14 MB came as 0, unknown), so it is where TOS says it ends. */
+  st_says(GEMDRIVE_CMD_HELLO, 0x00DE0B00u, 0x00E00000u, 0, 0x00030000u);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"machine\":\"falcon\""));
+  CHECK(has(body(), "\"ram_kb\":14336"));
+  CHECK(has(body(), "\"phystop_mismatch\":false"));
+  st_says(GEMDRIVE_CMD_HELLO, 0x003DA700u, 0x00400000u, 1024, 0x00020000u);
+  simple("GET", "/api/v1/system/machine");
+  CHECK(has(body(), "\"machine\":\"tt\""));
+  CHECK(has(body(), "\"ram_kb\":4096"));
+  CHECK(has(body(), "\"phystop_mismatch\":false"));
   CHECK_INT(connections(), 0);
 }
 

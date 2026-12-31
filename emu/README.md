@@ -22,6 +22,7 @@ mkdir -p emu/tos emu/sd
 ln -s "/path/to/tos104uk.img" emu/tos/tos104uk.img                          # ST
 ln -s "/path/to/TOS v1.62 (1990)(Atari Corp)(STE)(UK)[a].img" emu/tos/tos162uk.img      # STE
 ln -s "/path/to/TOS v2.06 (1991)(Atari Corp)(Mega-STE)(UK)[b].img" emu/tos/tos206uk.img # Mega STE
+ln -s "/path/to/TOS v4.04 (19xx)(Atari Corp)(Falcon).img" emu/tos/tos404.img # Falcon, --machine falcon
 ```
 
 `emu/tos/` and `emu/sd/` (the emulated card) are not committed. `build_hatari_fork.sh` builds the

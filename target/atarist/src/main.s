@@ -83,6 +83,9 @@ COLS_HIGH			equ 20		; 16 bit columns in the ST
 ROWS_HIGH			equ 200		; 200 rows in the ST
 BYTES_ROW_HIGH		equ 80		; 80 bytes per row in the ST
 PRE_RESET_WAIT		equ $FFFFF
+REZ_FALCON			equ 3		; Setscreen's resolution for a Falcon mode
+REZ_TT_HIGH			equ 6		; TT, 1280x960 mono
+MCH_FALCON			equ 3		; the high word of a Falcon's _MCH cookie
 
 ; If 1, the display will not use the framebuffer and will write directly to the
 ; display memory. This is useful to reduce the memory usage in the rp2040
@@ -179,6 +182,18 @@ get_screen_base		macro
 					move.w #2,-(sp)
 					trap #14
 					addq.l #2,sp
+					endm
+
+; XBIOS Setscreen, the addresses as they are. The long is the resolution in its
+; high word and, for resolution 3, the Falcon's mode in the low one.
+set_rez				macro
+					move.l \1, -(sp)
+					moveq #-1, d0
+					move.l d0, -(sp)
+					move.l d0, -(sp)
+					move.w #5, -(sp)
+					trap #14
+					lea 14(sp), sp
 					endm
 
 ; Check the left or right shift key. If pressed, exit.
@@ -309,10 +324,38 @@ start_rom_code:
 	move.b _conterm.w, -(sp)
 	or.b #%1000, _conterm.w
 
-; Get the resolution of the screen
+; Get the resolution of the screen. A TT's and a Falcon's own colour modes have
+; another layout, and the menu could not be read: they go to ST low while it
+; shows, and a5 keeps what to put back (menu_leave), 0 for nothing. It
+; survives the sends and the TOS calls. After Neil Rackett's change for the
+; app template.
 	get_rez
+	move.l a5, d1				; _MCH, from gemdrive_handshake
+	suba.l a5, a5
+	swap d1
+	subq.w #MCH_FALCON, d1
+	bne.s .rez_known
+	move.w d0, d3
+	move.l #$0058FFFF, -(sp)	; VsetMode(-1): the mode. Getrez knows only the
+	trap #14					; ST compatible ones, those with bit 7 set
+	addq.l #4, sp
+	tst.b d0
+	bmi.s .rez_compatible
+	swap d0
+	move.w #REZ_FALCON, d0
+	bra.s .rez_to_low
+.rez_compatible:
+	move.w d3, d0
+.rez_known:
 	cmp.w #2, d0				; Check if the resolution is 640x400 (high resolution)
 	beq .print_loop_high		; If it is, print the message in high resolution
+	bcs.s .print_loop_low		; ST low and medium
+	cmp.w #REZ_TT_HIGH, d0		; its mono monitor cannot show ST low
+	beq.s .print_loop_low
+.rez_to_low:
+	swap d0
+	move.l d0, a5
+	set_rez #0
 
 .print_loop_low:
 	vsync_wait
@@ -395,49 +438,16 @@ start_rom_code:
 	jmp (a0)
 	nop
 
+; The ways out of the menu go on in the cartridge: putting a larger screen mode
+; back may clear the screen memory this copy runs in.
 boot_gem:
-	; If we get here, continue loading GEM
-	restore_conterm
-    rts
-
-; Dispatcher invoked on CMD_START from the sentinel poll in
-; check_commands — the user picked [G] in the setup terminal
-; (or the autoboot countdown elapsed onto the GEMDRIVE-only path).
-; First call gemdrive_install (deferred copy + Setexc trap-#1 hook),
-; then jump to the diagnostic entry at offset +4 of the relocated
-; blob (entry table: bra.w install at +0, bra.w diagnostic at +4).
-; The diagnostic prints the GEMDRIVE banner; install_entry was
-; already run by gemdrive_install, so we route to +4 and not +0.
+	jmp boot_gem_rom
 rom_function:
-	restore_conterm		; the drivers and the programs see TOS's setting
-    jsr gemdrive_install
-    jmp GEMDRIVE_BLOB+4
-
-; Dispatcher invoked on CMD_START_RUNNER from the sentinel poll in
-; check_commands — the user pressed [U] in the setup terminal.
-; Install the deferred GEMDRIVE blob + trap-#1 hook so programs
-; the Runner Pexec's see the emulated drive, then hand control to
-; runner_entry. RUNNER_BLOB self-relocates from cartridge ROM into
-; the protected 16 KB region (above the relocated GEMDRIVE blob)
-; via runner.s' relocation harness, and never returns.
+	jmp rom_function_rom
 runner_function:
-	restore_conterm
-    jsr gemdrive_install
-    jmp RUNNER_BLOB
-
-; Dispatcher invoked on CMD_START_TSR — the user pressed [G] with the
-; GEMDRIVE Runner on. Installs
-; GEMDRIVE and the Runner's interrupt hook, then lets TOS boot on through
-; the AUTO folder to the desktop, where DEVOPS.ACC serves the foreground
-; Runner commands. runner_entry tells this from [U] by d6, which still
-; holds the sentinel value that dispatched us (gemdrive_install preserves
-; it), and returns instead of entering its poll loop. The GEMDRIVE banner
-; at +4 then returns to TOS, as on the [G] path.
+	jmp runner_function_rom
 tsr_function:
-	restore_conterm
-    jsr gemdrive_install
-    jsr RUNNER_BLOB
-    jmp GEMDRIVE_BLOB+4
+	jmp tsr_function_rom
 
 ; Shared functions included at the end of the file
 ; Don't forget to include the macros for the shared functions at the top of file
@@ -455,6 +465,62 @@ tsr_function:
 end_rom_code:
 
 	even
+
+; If we get here, continue loading GEM
+boot_gem_rom:
+	bsr.s menu_leave
+	rts
+
+; The menu is over: the console setting (under our return address) and the
+; screen mode as TOS left them.
+menu_leave:
+	move.l (sp)+, a4
+	restore_conterm
+	move.l a5, d0
+	beq.s .screen_kept
+	set_rez a5
+.screen_kept:
+	jmp (a4)
+
+; Dispatcher invoked on CMD_START from the sentinel poll in
+; check_commands — the user picked [G] in the setup terminal
+; (or the autoboot countdown elapsed onto the GEMDRIVE-only path).
+; First call gemdrive_install (deferred copy + Setexc trap-#1 hook),
+; then jump to the diagnostic entry at offset +4 of the relocated
+; blob (entry table: bra.w install at +0, bra.w diagnostic at +4).
+; The diagnostic prints the GEMDRIVE banner; install_entry was
+; already run by gemdrive_install, so we route to +4 and not +0.
+rom_function_rom:
+	bsr menu_leave
+    jsr gemdrive_install
+    jmp GEMDRIVE_BLOB+4
+
+; Dispatcher invoked on CMD_START_RUNNER from the sentinel poll in
+; check_commands — the user pressed [U] in the setup terminal.
+; Install the deferred GEMDRIVE blob + trap-#1 hook so programs
+; the Runner Pexec's see the emulated drive, then hand control to
+; runner_entry. RUNNER_BLOB self-relocates from cartridge ROM into
+; the protected 16 KB region (above the relocated GEMDRIVE blob)
+; via runner.s' relocation harness, and never returns.
+runner_function_rom:
+	bsr menu_leave
+    jsr gemdrive_install
+    jmp RUNNER_BLOB
+
+; Dispatcher invoked on CMD_START_TSR — the user pressed [G] with the
+; GEMDRIVE Runner on. Installs
+; GEMDRIVE and the Runner's interrupt hook, then lets TOS boot on through
+; the AUTO folder to the desktop, where DEVOPS.ACC serves the foreground
+; Runner commands. runner_entry tells this from [U] by d6, which still
+; holds the sentinel value that dispatched us (gemdrive_install preserves
+; it), and returns instead of entering its poll loop. The GEMDRIVE banner
+; at +4 then returns to TOS, as on the [G] path.
+tsr_function_rom:
+	bsr menu_leave
+    jsr gemdrive_install
+    jsr RUNNER_BLOB
+    jmp GEMDRIVE_BLOB+4
+
 
 ; -----------------------------------------------------------------------
 ; gemdrive_handshake — boot-time HELLO round-trip (called once from
@@ -501,6 +567,7 @@ gemdrive_handshake:
 	bne.s	.hs_machine
 	bclr	#0, MEGASTE_SPEED_CACHE_REG.w
 .hs_machine:
+	move.l	d6, a5				; for the menu: it cannot wait for the RP
 
 	; Logbase (XBIOS fn 2) → d0.l = screen base
 	move.w #2, -(sp)
@@ -642,18 +709,31 @@ gemdrive_install:
 	; the zone, then the zone itself, which then belongs to the initial
 	; process for good, and free what was below. GEMDOS hands out the
 	; lowest free memory that fits, so this finds the zone when it sits
-	; in the largest free block, ending at _memtop. Otherwise, as when
-	; [R] puts it outside GEMDOS's memory, everything is given back.
+	; in the largest free block. Otherwise, as when [R] puts it outside
+	; GEMDOS's memory, everything is given back.
+	; Where that block is comes from taking it once, not from _memtop: on a
+	; Falcon _memtop is the end of the RAM, above the screen, and the pool
+	; ends below it. The zone stayed free there, and a program started by
+	; another one was given it: clearing its memory erased GEMDRIVE.
 	move.l d0, d5				; d5 = zone start
 	move.l d1, d6				; d6 = the _memtop to publish
 	moveq #0, d7				; d7 = the block below, once taken
-	move.l memtop.w, d3			; d3 = top of GEMDOS's pool
 	move.l #-1, -(sp)
 	move.w #Malloc, -(sp)
 	trap #1
 	addq.l #6, sp				; d0 = largest free block
-	move.l d3, d4
-	sub.l d0, d4				; d4 = its start, if it ends at the top
+	move.l d0, d3
+	move.l d3, -(sp)
+	move.w #Malloc, -(sp)
+	trap #1
+	addq.l #6, sp
+	move.l d0, d4				; d4 = its start
+	beq.s .gd_reserved
+	add.l d4, d3				; d3 = its end
+	move.l d4, -(sp)
+	move.w #Mfree, -(sp)
+	trap #1
+	addq.l #6, sp
 	cmp.l d4, d5
 	bcs.s .gd_reserved			; zone below it: not GEMDOS's
 	move.l d5, d0
