@@ -12,8 +12,9 @@ reachable from this computer and checks, in order:
   machine    GET /api/v1/system/machine names the machine and the TOS it
              booted, as the TOS image's own OS header says, and its RAM
              agrees with _phystop
-  menu       the setup menu fills the screen (menu.png): a Falcon's own modes
-             showed it squeezed into the top of it, and unreadable
+  menu       the setup menu fills the screen (menu.png), in pixels twice as
+             wide as the screenshot's: a Falcon's own modes showed it squeezed
+             into the top, and ST medium every pair of characters twice
   upload     a file of many TCP windows arrives on the card whole
   runner     the boot countdown has started the Runner on the ST
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
@@ -39,6 +40,7 @@ Usage:
   tools/dev/emu_check.py --no-build --keep 30     keep each run up 30 s more
 """
 import argparse
+import itertools
 import json
 import os
 import shlex
@@ -67,9 +69,9 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB,
-# and a TT, checked on request (--machine st100 / st102 / st512 / st2m /
-# falcon / falcon14 / tt), not by "all".
+# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB
+# and one that starts in ST medium, and a TT, checked on request (--machine
+# st100 / st102 / st512 / st2m / falcon / falcon14 / falconmed / tt), not by "all".
 EXTRA_MACHINES = {
     "st100": ("st", "emu/tos/tos100uk.img"),
     "st102": ("st", "emu/tos/tos102uk.img"),
@@ -77,17 +79,20 @@ EXTRA_MACHINES = {
     "st2m": ("st", "emu/tos/tos104uk.img"),
     "falcon": ("falcon", "emu/tos/tos404.img"),
     "falcon14": ("falcon", "emu/tos/tos404.img"),
+    "falconmed": ("falcon", "emu/tos/tos404.img"),
     "tt": ("tt", "emu/tos/tos306uk.img"),
 }
+VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
-RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 1024, "falcon14": 14336}
+RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 1024, "falconmed": 1024, "falcon14": 14336}
 FIRST_PORT = 8080
 # The family GET /api/v1/system/machine should name for each (Hatari sets
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
 EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
                     "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
-                    "falcon": "falcon", "falcon14": "falcon", "tt": "tt"}
+                    "falcon": "falcon", "falcon14": "falcon",
+                    "falconmed": "falcon", "tt": "tt"}
 
 
 def tos_header(image: Path) -> dict:
@@ -102,9 +107,21 @@ def tos_header(image: Path) -> dict:
             "country": conf >> 1, "pal": bool(conf & 1)}
 
 
-def lowest_ink(png: Path) -> float:
-    """How far down a screenshot the lowest row with black and white in it is,
-    from 0 to 1, without Hatari's status bar."""
+def nvram(mode: int) -> bytes:
+    """A Falcon's NVRAM as Hatari keeps it in hatari.nvram: its defaults with
+    another video mode, and the checksum."""
+    data = bytearray(50)
+    data[8:17] = 17, 46, 32, 1, 255, 0, 1, 10, 135
+    data[14:16] = mode >> 8, mode & 0xFF
+    total = sum(data[:48]) & 0xFF
+    data[48:] = total ^ 0xFF, total
+    return bytes(data)
+
+
+def menu_ink(png: Path) -> tuple:
+    """Of a screenshot without Hatari's status bar: how far down the lowest row
+    with black and white in it is, and how many of the black runs in such rows
+    are an odd number of pixels long, both from 0 to 1."""
     data, pos, idat, plte = png.read_bytes(), 8, b"", b""
     while pos < len(data):
         size, kind = struct.unpack_from(">I4s", data, pos)
@@ -119,7 +136,8 @@ def lowest_ink(png: Path) -> float:
     if depth != 8 or colour not in (2, 3, 6):
         raise ValueError(f"PNG depth {depth}, colour type {colour}")
     bpp = {2: 3, 3: 1, 6: 4}[colour]
-    raw, stride, prev, lowest = zlib.decompress(idat), width * bpp, None, 0
+    raw, stride, lowest = zlib.decompress(idat), width * bpp, 0
+    runs = odd = 0
     bottom = height - 40  # the status bar
     prev = bytearray(stride)
     for y in range(bottom):
@@ -133,12 +151,17 @@ def lowest_ink(png: Path) -> float:
                 a = min((a, b, c), key=lambda v: abs(p - v))
             row[i] = (row[i] + (0, a, b, (a + b) // 2, a)[how]) & 0xFF
         prev = row
-        pixels = {bytes(row[i:i + bpp][:3]) for i in range(0, stride, bpp)}
+        line = [bytes(row[i:i + bpp][:3]) for i in range(0, stride, bpp)]
         if colour == 3:
-            pixels = {plte[3 * p[0]:3 * p[0] + 3] for p in pixels}
+            line = [plte[3 * p[0]:3 * p[0] + 3] for p in line]
+        pixels = set(line)
         if b"\0\0\0" in pixels and any(min(p) > 200 for p in pixels):
             lowest = y
-    return lowest / bottom
+            lengths = [len(list(run)) for black, run
+                       in itertools.groupby(line, lambda p: p == b"\0\0\0") if black]
+            runs += len(lengths)
+            odd += sum(n % 2 for n in lengths)
+    return lowest / bottom, odd / max(runs, 1)
 
 
 # ST keyboard scancodes of the letters, for keys on the setup menu.
@@ -163,13 +186,26 @@ class Run:
                       "--frames", str(frames), "--machine", hatari,
                       "--tos", str(ROOT / tos), "--sd", str(self.sd),
                       "--log", str(log), "--timeout", str(timeout or 600)]
+        env = dict(os.environ)
+        if self.machine in VMODE:  # Hatari reads it from its (empty) home
+            real = env.get("EMUMD_HATARI") or str(
+                DEV / "builds/emumd-cache/hatari-fork/build/src/hatari")
+            (self.work / "hatari.nvram").write_bytes(nvram(VMODE[self.machine]))
+            start = self.work / "hatari.sh"
+            start.write_text(
+                "#!/bin/sh\n"
+                'for d in "$HOME/Library/Application Support/Hatari" "$HOME/.config/hatari"; do\n'
+                f'  mkdir -p "$d" && cp {shlex.quote(str(self.work / "hatari.nvram"))} "$d/"\n'
+                f'done\nexec {shlex.quote(real)} "$@"\n')
+            start.chmod(0o755)
+            env["EMUMD_HATARI"] = str(start)
         for opt in options:  # flash= last: older EmuMDs read it to the end
             cmd += ["-O", opt]
         if extra:
             cmd += ["--"] + list(extra)
         # Its own process group: Hatari ignores SIGTERM, and killing mdfw
         # alone would leave it running and holding its port.
-        return subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL,
+        return subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
     def stop(self, proc, wait=15):
@@ -379,7 +415,7 @@ class Run:
     def check_menu(self):
         """The ST has checked in: the menu follows the start-up message. Looked
         for until a mode starts, whose screen may be full too."""
-        depth = 0.0
+        depth, odd = 0.0, 0.0
         for _ in range(8):
             time.sleep(0.5)
             self.hatari("hatari-shortcut screenshot")
@@ -389,10 +425,11 @@ class Run:
             if any(f"Sending command: 0000000{n}" in log for n in (4, 5, 6)):
                 break
             if shots:
-                depth = lowest_ink(shots[-1].rename(self.work / "menu.png"))
-            if depth > 0.6:
+                depth, odd = menu_ink(shots[-1].rename(self.work / "menu.png"))
+            if depth > 0.6 and odd < 0.1:
                 break
-        self.record("menu", depth > 0.6, f"down to {depth:.0%} of the screen")
+        self.record("menu", depth > 0.6 and odd < 0.1, f"down to {depth:.0%} of the screen"
+                    + (f", {odd:.0%} of it in narrow pixels" if odd >= 0.1 else ""))
 
     def reset(self):
         if not self.args.reset:

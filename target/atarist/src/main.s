@@ -235,6 +235,7 @@ check_keys			macro
 					endm
 
 check_commands		macro
+					bsr clear_caches		; the sentinel itself, not an old copy
 					move.l CMD_MAGIC_SENTINEL_ADDR, d6	; Store in the D6 register the remote command value
 					cmp.l #CMD_TERMINAL, d6		; Check if the command is a terminal command
 					bne.s .\@check_reset
@@ -303,7 +304,8 @@ pre_auto:
 	lea SCREEN_SIZE(a2), a2		; Move to the work area just after the screen memory
 	move.l a2, a3				; Save the relocation destination address in A3
 	; Copy the code out of the ROM to avoid unstable behavior
-    move.l #end_rom_code - start_rom_code, d6
+    ; (in longs, rounded up: the last instruction is the sender's rts)
+    move.l #(end_rom_code - start_rom_code + 3), d6
     lea start_rom_code, a1    ; a1 points to the start of the code in ROM
     lsr.w #2, d6
     subq #1, d6
@@ -325,10 +327,10 @@ start_rom_code:
 	or.b #%1000, _conterm.w
 
 ; Get the resolution of the screen. A TT's and a Falcon's own colour modes have
-; another layout, and the menu could not be read: they go to ST low while it
-; shows, and a5 keeps what to put back (menu_leave), 0 for nothing. It
-; survives the sends and the TOS calls. After Neil Rackett's change for the
-; app template.
+; another layout, and so has ST medium, which both can start in: the menu could
+; not be read. They go to ST low while it shows, and a5 keeps what to put back
+; (menu_leave), 0 for nothing. It survives the sends and the TOS calls. After
+; Neil Rackett's change for the app template.
 	get_rez
 	move.l a5, d1				; _MCH, from gemdrive_handshake
 	suba.l a5, a5
@@ -340,7 +342,10 @@ start_rom_code:
 	trap #14					; ST compatible ones, those with bit 7 set
 	addq.l #4, sp
 	tst.b d0
-	bmi.s .rez_compatible
+	bpl.s .rez_falcon
+	cmp.w #1, d3				; ST medium: back to this very mode too
+	bne.s .rez_compatible
+.rez_falcon:
 	swap d0
 	move.w #REZ_FALCON, d0
 	bra.s .rez_to_low
@@ -349,7 +354,8 @@ start_rom_code:
 .rez_known:
 	cmp.w #2, d0				; Check if the resolution is 640x400 (high resolution)
 	beq .print_loop_high		; If it is, print the message in high resolution
-	bcs.s .print_loop_low		; ST low and medium
+	tst.w d0
+	beq.s .print_loop_low		; ST low
 	cmp.w #REZ_TT_HIGH, d0		; its mono monitor cannot show ST low
 	beq.s .print_loop_low
 .rez_to_low:
@@ -459,6 +465,7 @@ tsr_function:
 ; Runner runs in place from cartridge ROM, so a cross-module BSR
 ; back into main.o resolves fine.
     xdef send_sync_command_to_sidecart
+NO_WRITE_SENDER equ 1
     include "inc/sidecart_functions.s"
 
 

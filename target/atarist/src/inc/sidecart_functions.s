@@ -13,7 +13,9 @@ HARDWARE_TYPE_ADDR                      equ (RANDOM_TOKEN_SEED_ADDR + 8 + (SHARE
                                                     ; token, the seed and a reserved long
 
 COMMAND_SYNC_CODE_SIZE                  equ (4 + _end_sync_code_in_stack - _start_sync_code_in_stack)
+    ifnd NO_WRITE_SENDER
 COMMAND_SYNC_WRITE_CODE_SIZE            equ (4 + _end_sync_write_code_in_stack - _start_sync_write_code_in_stack)
+    endc
 
 COMMAND_SYNC_USE_DSKBUF                 equ 0       ; Use different disk buffers to store the sync wait code
                                                     ; 2: Use the stack to store the code. Dangerous
@@ -34,17 +36,79 @@ COMMAND_SYNC_USE_DSKBUF                 equ 0       ; Use different disk buffers
 ; _longframe before any variable is read: in md-drives-emulator the setup menu
 ; read the machine from the wrong place, and a Mega STE ran movec and showed
 ; four bombs. Keeps every register.
-clear_icache_after_copy:
+; The data cache goes too: when the cartridge is not marked "cache inhibit" (see
+; cartridge_guard) it may hold an old copy of the shared region, so the polls of
+; the sentinel call this before each read.
+clear_caches:
     tst.w $59e.w                        ; _longframe: 0 on a 68000
-    beq.s .clear_icache_done
+    beq.s .clear_caches_done
     cmp.l #COOKIE_JAR_TT, HARDWARE_TYPE_ADDR
-    bcs.s .clear_icache_done
+    bcs.s .clear_caches_done
     move.l d7, -(sp)
     dc.w $4e7a, $7002                   ; movec cacr, d7
-    or.w #$0008, d7                     ; CI: clear the instruction cache
+    or.w #$0808, d7                     ; CD and CI: clear the data and instruction caches
     dc.w $4e7b, $7002                   ; movec d7, cacr
     move.l (sp)+, d7
-.clear_icache_done:
+.clear_caches_done:
+    rts
+
+; A 68030 reads the cartridge a word at a time, and so loses bit 0 of every word
+; a command sends, unless the MMU marks the page "cache inhibit"; with the data
+; cache on, whole reads go missing too. TOS marks it, but the mark can be missing:
+; a Falcon that works stops sending bit 0 when it is taken away, or the MMU
+; turned off. So the senders below start with bsr cartridge_guard: on a
+; 68030 the rest of the sender runs with TT0 (its transparent translation
+; register 0) making all data reads of $00xxxxxx uncached, whatever the MMU's
+; tables say. The data cache is emptied before the first read, since TT0 does not
+; stop it answering from a copy it already has (a program's debug bytes leave
+; them, and a command was lost and sent again), and once more after the caller's
+; TT0 is back, so that the answer is read from the cartridge. Only a 68030 has
+; the register: the _CPU cookie tells it, _MCH does not (a Falcon can have a
+; 68060).
+; Changes d7 and a0, which the senders do not take from their callers.
+; DEVOPS.ACC sends in user mode, where none of this can run: it assembles the
+; senders without the guard and does the same around its traffic.
+cartridge_guard:
+    bsr.s cpu_type
+    cmp.w #30, d7
+    bne.s guard_done
+    move.l (sp)+, a0                    ; the rest of the sender
+    subq.l #4, sp
+    dc.w $f017, $0a00                   ; pmove tt0, (sp)
+    move.l #$00008614, -(sp)            ; enabled, cache inhibit, reads only, data
+    dc.w $f017, $0800                   ; pmove (sp), tt0
+    addq.l #4, sp
+    bsr.s empty_data_cache
+    jsr (a0)
+    dc.w $f017, $0800                   ; pmove (sp), tt0: the caller's
+    addq.l #4, sp
+; A 68030 only. Changes d7.
+empty_data_cache:
+    dc.w $4e7a, $7002                   ; movec cacr, d7
+    or.w #$0800, d7                     ; CD: clear the data cache
+    dc.w $4e7b, $7002                   ; movec d7, cacr
+guard_done:
+    rts
+
+; The _CPU cookie in d7 (30 for a 68030), 0 on a 68000 or without the cookie.
+; In supervisor mode. Changes a0.
+cpu_type:
+    moveq #0, d7
+    tst.w $59e.w                        ; _longframe: 0 on a 68000
+    beq.s .cpu_done
+    move.l _p_cookies.w, d7
+    beq.s .cpu_done
+    move.l d7, a0
+.cpu_cookie:
+    move.l (a0)+, d7
+    beq.s .cpu_done
+    cmp.l #'_CPU', d7
+    beq.s .cpu_found
+    addq.l #4, a0
+    bra.s .cpu_cookie
+.cpu_found:
+    move.l (a0), d7
+.cpu_done:
     rts
 
 ; Send an sync command to the Sidecart
@@ -57,6 +121,9 @@ clear_icache_after_copy:
 ; d0: error code, 0 if no error
 ; d1-d7 are modified. a0-a3 modified.
 send_sync_command_to_sidecart:
+    ifnd NO_SENDER_GUARD
+    bsr cartridge_guard
+    endc
     ; The random token is used to synchronize with the sidecart
     move.l RANDOM_TOKEN_SEED_ADDR, d2
 
@@ -80,7 +147,7 @@ send_sync_command_to_sidecart:
 _copy_sync_code:
         move.w (a1)+, (a2)+
         dbf d7, _copy_sync_code
-        bsr clear_icache_after_copy
+        bsr clear_caches
     endif
 
     ; The sync command synchronize with a random token
@@ -205,6 +272,7 @@ _sync_token_found:
     rts                                 ; Return to the code
 _end_sync_code_in_stack:
 
+    ifnd NO_WRITE_SENDER                ; main.s sends no blocks
 ; Send an sync write command to the Sidecart
 ; Wait until the command sets a response in the memory with a random number used as a token
 ; Input registers:
@@ -216,10 +284,12 @@ _end_sync_code_in_stack:
 ; a4: address of the buffer to write in the sidecart
 ; Output registers:
 ; d0: error code, 0 if no error
-; d7: 16 bit checksum of the data written from address from a4 to a4 + d6
 ; a4: next address in the computer memory to retrieve
-; d1-d6 are modified. a0-a3 modified.
+; d1-d7 are modified. a0-a3 modified.
 send_sync_write_command_to_sidecart:
+    ifnd NO_SENDER_GUARD
+    bsr cartridge_guard
+    endc
     ; The random token is used to synchronize with the sidecart
     move.l RANDOM_TOKEN_SEED_ADDR, d2
 
@@ -243,7 +313,7 @@ send_sync_write_command_to_sidecart:
 _copy_sync_code_write:
         move.w (a1)+, (a2)+
         dbf d7, _copy_sync_code_write
-        bsr clear_icache_after_copy
+        bsr clear_caches
     endif
 
 ; Adjust the payload size to include the buffer
@@ -417,3 +487,4 @@ _sync_write_token_found:
     rts                                 ; Return to the code
 
 _end_sync_write_code_in_stack:
+    endc
