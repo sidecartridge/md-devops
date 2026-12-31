@@ -12,6 +12,8 @@ Fixes for what users reported after v1.2.0.
   for each file, too little for a game with large data files. Reported by
   [@theimann](https://github.com/theimann) (#56). What `runner adv load` puts
   in the ST's memory stays at 4 MB.
+- **A program that leaves a Mega STE's cache on no longer stops the Runner.**
+  Its end was never reported, and the Runner stayed busy until a reset.
 - **A full card says so.** An upload that no longer fits ends with "The SD card
   is full" instead of a write error.
 
