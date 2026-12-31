@@ -92,7 +92,7 @@ python3 cli/sidecart.py gemdrive rm SWITCHER.TOS
 | `405 Method Not Allowed` | Always carries `Allow:`. |
 | `409 Conflict` | Target exists, non-empty folder delete, root delete, file open elsewhere, read-only. |
 | `411 Length Required` | `PUT` without `Content-Length`. |
-| `413 Payload Too Large` | Upload body > 4 MB, or a `rom4` body > 1024 bytes. |
+| `413 Payload Too Large` | A file over 64 MB, a Runner load over 4 MB, or a `rom4` body > 1024 bytes. |
 | `414 URI Too Long` | `uri_too_long`: the URL path or the query string is longer than 191 characters. Nothing is done. |
 | `415 Unsupported Media Type` | Wrong request `Content-Type` on a JSON route. |
 | `416 Range Not Satisfiable` | Range outside file bounds. Carries `Content-Range: bytes */<size>`. |
@@ -301,7 +301,7 @@ alone it answers `checked_in: false` until the ST is reset.
 | `tos.pal` | Bit 0 of `os_conf`: `true` for a PAL TOS, `false` for NTSC. |
 | `tos` | `null` if the ST checked in but its TOS details did not arrive (they are sent right after, in a command of their own). |
 | `phystop` | `_phystop` (`$42E`): the top of ST RAM as TOS sees it. |
-| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`); `null` when the configuration is not one the firmware knows. |
+| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`), without the second bank when `phystop` is where the first one ends (512 KB, 2 MB); `null` when the configuration is not one the firmware knows. |
 | `phystop_mismatch` | `true` when `phystop` and `ram_kb` disagree, the sign of a program that lowered `_phystop` and survived a warm reset (the menu shows `(!)`): power-cycle the ST. |
 | `screen_base` | The screen's address (XBIOS `Logbase`) at boot. |
 
@@ -433,7 +433,14 @@ Body is the raw file bytes. `Content-Length` is required.
 existing one when `overwrite=1`). `overwrite=` defaults to `0`; any
 value other than `0` or `1` returns `400 bad_query`.
 
-Body cap: **4 MB** (`HTTP_MAX_UPLOAD_BYTES`). Larger → `413`.
+One file can be up to **64 MB** (`HTTP_MAX_UPLOAD_BYTES`); larger → `413`.
+The GEMDRIVE folder itself has no limit. Until the upload ends, every other
+upload or download answers `503 busy`, which for a large file can be minutes.
+
+A `Content-Length` that is not a number, or is given twice →
+`400 bad_request`, on every route.
+If the card fills up → `500 disk_error`, whose message says so; the partial
+file is removed, and an existing file stays as it was.
 
 **Success:**
 - `201 Created` on a new file (carries
@@ -450,15 +457,19 @@ exists and `overwrite=0`, the target path is the drive
 root, or the existing file is open on the ST or read-only, which is
 found once the body has arrived and discards the upload),
 `409 is_directory` (target path is a directory),
-`411 length_required`, `413 payload_too_large`, `503 busy`.
+`411 length_required`, `413 payload_too_large`, `500 disk_error`,
+`503 busy`.
 
 An overwrite is written to a temporary file in the same folder,
 `UPLOAD~0.TMP` or `UPLOAD~1.TMP`, and replaces the existing file only
 once the whole body is on the card; the ST can see the temporary file
 while the upload runs. If the client closes the connection before
 `Content-Length` bytes arrive — or FatFs returns an error mid-write —
-the partially-written file is deleted before the response is sent, and
-a file being overwritten is left as it was.
+the partially-written file is deleted, and a file being overwritten is left
+as it was. Restarting the device during an upload, with SELECT for instance,
+leaves the partial or temporary file on the card. If the card fails so badly
+that the file cannot be deleted, a `disk_error`'s message says that it was left
+on the card.
 
 **`curl`**:
 ```sh
@@ -1028,10 +1039,13 @@ Bank decode table (matches Atari ST hardware):
 | Nibble (bin) | bank0 | bank1 |
 | ------------ | ----- | ----- |
 | `0000`       | 128   | 128   |
-| `0100`       | 512   | 128   |
+| `0100`       | 512   | 128, or 0 |
 | `0101`       | 512   | 512   |
-| `1000`       | 2048  | 128   |
+| `1000`       | 2048  | 128, or 0 |
 | `1010`       | 2048  | 2048  |
+
+The MMU has one value for a second bank of 128 KB and for no second bank.
+`bank1_kb` is 0 when `phystop` is where the first bank ends, as on a 512 KB ST.
 
 **`curl`**:
 ```sh
@@ -1200,7 +1214,7 @@ Validation:
   `[membottom, phystop)` per the most recent meminfo snapshot.
   The handler triggers `RUNNER_ADV_CMD_MEMINFO` itself if no
   snapshot is cached. → `400 ram_overflow` if it doesn't fit.
-- Body Content-Length ≤ 4 MB. → `413 payload_too_large`.
+- Body Content-Length ≤ 4 MB (`HTTP_MAX_LOAD_BYTES`): it goes into the ST's memory. → `413 payload_too_large`.
 - `size`, when present, caps the upload (`min(file_size, size)`).
   Trailing bytes past the cap are silently dropped (cap-and-truncate).
 
@@ -1243,19 +1257,23 @@ bad size), `400 ram_overflow`, `409 runner_inactive`,
 A high-bandwidth, zero-CPU-overhead path the Atari ST (and any
 TOS / PRG it runs) can use to stream diagnostic bytes back to a
 workstation. The capture rides on the existing ROM3 protocol
-pipeline: every read in `$FBFF00..$FBFFFF` is filtered on the
-RP side, and the byte (`address & 0xFF`) is appended to a small
+pipeline: every read in `$FBFC00..$FBFDFF` is filtered on the
+RP side, and the byte (`(address >> 1) & 0xFF`) is appended to a small
 ring drained by HTTP and / or USB CDC consumers.
 
 **m68k emit form (the public ABI)**:
 
 ```c
-#define DEBUG_BASE 0xFBFF00UL
-(void)*(volatile char *)(DEBUG_BASE + c);   // emit byte c
+#define DEBUG_BASE 0xFBFC00UL
+(void)*(volatile char *)(DEBUG_BASE + 2 * c);   // emit byte c
 ```
 
 One cartridge cycle per byte. The 8-bit read result is undefined
 and MUST be discarded.
+
+The older form, `0xFBFF00 + c`, is still captured (firmware before
+v1.2.1 knows only that one), but bit 0 of every byte is lost on a
+Mega STE with its cache on and on a 68030.
 
 The capture is gated on the firmware-mode flag — it goes live
 the moment the user picks `[U]` or `[G]` in the setup

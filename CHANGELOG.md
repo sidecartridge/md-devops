@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.2.1 (2026-12-31)
+
+Fixes for what users reported after v1.2.0.
+
+- **An ST with 512 KB reports 512 KB.** The menu showed `(!)` beside Phystop,
+  and `sidecart machine` and `runner meminfo` counted 640 KB. Reported by
+  [@darrenbirks](https://github.com/darrenbirks) (#57). The same fault on an ST
+  with 2 MB, which counted 2,176 KB, is fixed too.
+- **Files up to 64 MB can be sent to the GEMDRIVE folder.** The limit was 4 MB
+  for each file, too little for a game with large data files. Reported by
+  [@theimann](https://github.com/theimann) (#56). What `runner adv load` puts
+  in the ST's memory stays at 4 MB.
+- **The ST keeps working while a file is sent.** During a long upload to the
+  GEMDRIVE folder, a program's disk calls could fail, and after a reset of the
+  ST the Runner did not come back until the upload ended.
+- **Debug text arrives intact on a Mega STE with its cache on.** Letters came
+  out changed (`A` as `@`). Found and measured by
+  [@theimann](https://github.com/theimann) (#55). A program has to send in the
+  new way, `$FBFC00 + 2 * c`, for this: see "Debug traces" in the README. The
+  old way still works as before.
+- **A program that leaves a Mega STE's cache on no longer stops the Runner.**
+  Its end was never reported, and the Runner stayed busy until a reset.
+- **A full card says so.** An upload that no longer fits ends with "The SD card
+  is full" instead of a write error.
+
 ## v1.2.0 (2026-12-10) — the GEMDRIVE Runner
 
 Run programs from the GEM desktop, feed data to a program while it runs,

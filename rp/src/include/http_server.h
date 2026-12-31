@@ -49,4 +49,10 @@ void http_server_deinit(void);
  */
 void http_server_driveStreams(void);
 
+/**
+ * @brief Let the clients that upload a file send more. Called from the main
+ *        loop, and only from there: see the definition.
+ */
+void http_server_resumeUploads(void);
+
 #endif  // HTTP_SERVER_H

@@ -1255,7 +1255,15 @@ adv_cache_off:
 ; answered in its place, and the report was lost. The hold byte makes
 ; them wait for a later interrupt, as they do while GEMDRIVE is in a call.
 ;
+; A program can end with a Mega STE's cache on. Bit 0 of every word sent is
+; then lost, the header's too, so the RP never saw the report and the Runner
+; stayed busy. The cache goes off here and stays off, as main.s leaves it.
+;
 runner_report:
+	cmp.l	#COOKIE_JAR_MEGASTE, SHARED_VARIABLES_ADDR+(SHARED_VARIABLE_HARDWARE_TYPE*4)
+	bne.s	.report_cache_off
+	bclr	#0, MEGASTE_SPEED_CACHE_REG.w
+.report_cache_off:
 	lea	runner_entry-(RUNNER_ABOVE_GEMDRIVE_OFFSET-RUNNER_HOLD_OFFSET)(pc), a0
 	st	(a0)
 	movem.l	d1-d7, -(sp)

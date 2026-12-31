@@ -76,7 +76,9 @@ class Api:
     def put_file(self, remote: str, data: bytes) -> int:
         status, _ = self.request(
             "PUT", f"/api/v1/gemdrive/files/{remote}?overwrite=1", data,
-            {"Content-Length": str(len(data))}, timeout=max(self.timeout, 60))
+            {"Content-Length": str(len(data))},
+            # Python counts it for the whole body: allow for 20 KB/s.
+            timeout=max(self.timeout, 60, len(data) / 20480))
         return status
 
     def get_file(self, remote: str) -> bytes | None:

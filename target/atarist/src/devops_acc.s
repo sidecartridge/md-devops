@@ -21,7 +21,7 @@
 ; drive and directory are the desktop's too. The accessory keeps the
 ; Runner's cwd itself and sets it again before every command.
 ;
-; Trace lines go to the debug-capture window ($FBFF00 + byte), so they
+; Trace lines go to the debug-capture window ($FBFC00 + 2 * byte), so they
 ; reach `sidecart debug tail` and the USB serial port, not the screen.
 ; The Desk menu entry opens an alert with what the accessory knows
 ; itself: the Runner's cwd and the last command it served.
@@ -45,7 +45,7 @@ RUNNER_PATH		equ (RUNNER_BASE + $000)		; NUL-terminated
 RUNNER_CMDLINE		equ (RUNNER_BASE + $080)		; TOS length-prefixed
 RUNNER_BASEPAGE		equ (RUNNER_BASE + $194)		; staged for Pexec(4) / Mfree
 BASEPAGE_P_ENV		equ $2C			; p_env: the environment's own block
-DEBUG_BASE		equ $FBFF00				; read $FBFF00 + c to emit c
+DEBUG_BASE		equ $FBFC00				; read $FBFC00 + 2 * c to emit c
 
 ; --- Constants inc/sidecart_functions.s needs (same values as runner.s) ---
 RANDOM_TOKEN_ADDR	equ (SHARED_BLOCK_ADDR + 4)
@@ -665,6 +665,7 @@ debug_puts:
 	moveq	#0, d0
 	move.b	(a1)+, d0
 	beq.s	.done
+	add.w	d0, d0				; an even address: see debugcap.h
 	tst.b	(a0, d0.w)			; the read itself is the emit
 	bra.s	.next
 .done:

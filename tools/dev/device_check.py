@@ -202,7 +202,7 @@ class Check:
             self.check_wifi()
         if "sd-pull" in self.args.check:
             self.check_sd_pull()
-        if not self.programs() and not {"locked", "soak", "reset-run"} & set(self.args.check):
+        if not self.programs() and not {"locked", "soak", "cache", "reset-run"} & set(self.args.check):
             return self.finish()
         if self.machine_report and not self.machine_report.get("checked_in"):
             self.step("st checked in", "fail", "no boot report from the ST since the device "
@@ -220,6 +220,8 @@ class Check:
                 self.check_locked()
             if "soak" in self.args.check:
                 self.check_soak()
+            if "cache" in self.args.check:
+                self.check_cache()
             if "reset-run" in self.args.check:
                 self.check_reset_run()
         return self.finish()
@@ -339,24 +341,26 @@ class Check:
                       result["exit_code"] == 0 else "fail", result["detail"])
 
     def check_transfer(self):
-        """--check transfer: a 4 MB file up and down, byte for byte; then an
-        upload cut off half way, which must leave nothing on the card."""
+        """--check transfer: a file of --transfer-mb up and down, byte for
+        byte; then an upload cut off half way, which must leave nothing on the
+        card."""
+        mb = self.args.transfer_mb
         before = self.api.get("/api/v1/system/health")
-        data = os.urandom(4 * 1024 * 1024)
+        data = os.urandom(mb * 1024 * 1024)
         start = time.time()
-        status = self.api.put_file("XFER4MB.BIN", data)
+        status = self.api.put_file("XFER.BIN", data)
         up = time.time() - start
-        if not self.step("transfer: 4 MB up", "pass" if status in (200, 201) else "fail",
+        if not self.step(f"transfer: {mb} MB up", "pass" if status in (200, 201) else "fail",
                          f"HTTP {status} in {up:.1f} s ({len(data) / up / 1024:.0f} KB/s)"):
             return
         start = time.time()
-        back = self.api.get_file("XFER4MB.BIN")
+        back = self.api.get_file("XFER.BIN")
         down = time.time() - start
         same = back is not None and hashlib.md5(back).digest() == hashlib.md5(data).digest()
-        self.step("transfer: 4 MB down", "pass" if same else "fail",
+        self.step(f"transfer: {mb} MB down", "pass" if same else "fail",
                   f"{'identical' if same else 'DIFFERENT' if back else 'not read'}"
                   f" in {down:.1f} s ({len(data) / down / 1024:.0f} KB/s)")
-        self.api.delete_file("XFER4MB.BIN")
+        self.api.delete_file("XFER.BIN")
 
         # An upload whose client goes away half way.
         host, _, port = self.args.host.partition(":")
@@ -484,6 +488,52 @@ class Check:
             self.step("soak: no memory lost", "pass" if free_after == free_before else "fail",
                       f"largest free block {free_before} before, {free_after} after")
 
+    def check_cache(self):
+        """--check cache: with a Mega STE's cache on, bit 0 of every word the
+        ST sends is lost. MSTESPD.TOS leaves it on, by run and by load and
+        exec: each end must be reported. Then DBGBYTES.TOS, whose judge.py
+        reads what arrived. EmuMD cannot show either. It leaves the machine at
+        16 MHz."""
+        if (self.machine_report or {}).get("machine") != "megaste":
+            self.step("cache", "skipped", "only a Mega STE has this cache")
+            return
+        speed = ROOT / "target/atarist/test/mste-speed/dist/MSTESPD.TOS"
+        sender = ROOT / "target/atarist/test/debug-bytes/dist/DBGBYTES.TOS"
+        for prog in (speed, sender):
+            self.api.put_file(prog.name, prog.read_bytes())
+
+        def started(what, path, body, command):
+            before, start = self.api.get("/api/v1/runner"), time.time()
+            status, reply = self.api.json("POST", path, body)
+            result = (st_programs.wait_program(self.api, before, start, 60, command=command)
+                      if status == 202 else
+                      {"ok": False, "exit_code": None,
+                       "detail": f"answered {status} {reply.get('code', '')}"})
+            return self.step(f"cache: {what}", "pass" if result["ok"] and
+                             result["exit_code"] == 0 else "fail", result["detail"])
+
+        on = {"path": "/" + speed.name, "cmdline": "16"}
+        for n in (1, 2):
+            if not started(f"run, cache left on #{n}", "/api/v1/runner/run", on, "EXECUTE"):
+                return  # the Runner is stuck: `runner reset`
+        status, reply = self.api.json("POST", "/api/v1/runner/load", on)
+        if not self.step("cache: load", "pass" if status == 200 and reply.get("loaded") else "fail",
+                         f"HTTP {status} {reply.get('code', '')}"):
+            return
+        if not started("exec, cache left on", "/api/v1/runner/exec", {}, "PEXEC_EXEC"):
+            return
+        self.api.json("POST", "/api/v1/runner/unload", {})
+        if not started("DBGBYTES.TOS", "/api/v1/runner/run",
+                       {"path": "/" + sender.name, "cmdline": ""}, "EXECUTE"):
+            return
+        time.sleep(2)  # what is still on its way
+        judge = subprocess.run([sys.executable, str(sender.parent.parent / "judge.py"),
+                                str(self.work / "debug.txt")], capture_output=True, text=True)
+        (self.work / "bytes.txt").write_text(judge.stdout + judge.stderr)
+        self.step("cache: every byte value", "pass" if judge.returncode == 0 else "fail",
+                  f"{judge.returncode} series wrong (bytes.txt)" if judge.returncode else
+                  "as expected in both forms (bytes.txt)")
+
     def check_reset_run(self):
         """--check reset-run: `runner reset`, then `runner run` at once is
         refused (503) until the Runner is back; then a program runs."""
@@ -604,14 +654,19 @@ def main() -> int:
                     help='a sidecart command to repeat while each program runs, '
                     'e.g. "runner adv meminfo"')
     ap.add_argument("--check", action="append", default=[],
-                    choices=["transfer", "wifi", "sd-pull", "locked", "soak", "reset-run"],
-                    help="transfer: 4 MB up and down, and an upload cut off; wifi: the "
+                    choices=["transfer", "wifi", "sd-pull", "locked", "soak", "cache", "reset-run"],
+                    help="transfer: a file up and down, and an upload cut off; wifi: the "
                     "device rejoins by itself (debug build, probe); sd-pull: pull the card "
                     "and put it back when told; locked: a file "
                     "a program has open answers 409 (HOLDOPEN.TOS); soak: --soak-cycles of the "
                     "Runner's load, exec and unload, memory measured before and after; "
+                    "cache: on a Mega STE, a program that leaves the cache on is reported, and "
+                    "every byte value arrives on the debug channel; "
                     "reset-run: runner reset, "
                     "then run refused until the Runner is back (repeatable)")
+    ap.add_argument("--transfer-mb", type=int, default=4, metavar="N",
+                    help="size of --check transfer's file (default 4; the device "
+                         "takes up to 64)")
     ap.add_argument("--soak-cycles", type=int, default=20, metavar="N",
                     help="cycles for --check soak (default 20)")
     ap.add_argument("--machine", help="name the machine (default: read over the probe)")

@@ -4,14 +4,21 @@
  * is no network in between (see "The network, faked").
  * UNITS: rp/src/http_server.c
  */
+#include "chandler.h"
+#include "emul.h"
+#include "ff.h"
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
+#include "runner.h"
+#include "select.h"
 
 /* --- The network, faked ---------------------------------------------------
  * The server's side of lwIP is a handful of calls. These take their place:
  * what the server writes is appended to `sent`, and fills the connection's
  * send buffer until the client "acknowledges" it (ack_all), as a real one
- * does, so the server's sending in pieces is exercised too. */
+ * does, so the server's sending in pieces is exercised too. The client in
+ * turn sends no more than the server's window has room for, and the server has
+ * to have given all of it back before it closes. */
 static err_t unit_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t len,
                             u8_t flags);
 static err_t unit_tcp_output(struct tcp_pcb *pcb);
@@ -26,7 +33,51 @@ static u8_t unit_pbuf_free(struct pbuf *p);
 #define tcp_recved unit_tcp_recved
 #define pbuf_free unit_pbuf_free
 
+/* The card's room, faked the same way: once cardRoom bytes have been written
+ * the card is full, which FatFs reports as FR_OK with fewer bytes written. */
+static FRESULT unit_f_write(FIL *file, const void *data, UINT size, UINT *written);
+#define f_write unit_f_write
+/* And its faults: calls that fail with a disk error. A file whose f_close
+ * failed stays open, and locked, as FatFs leaves it. */
+static FRESULT unit_f_close(FIL *file);
+static FRESULT unit_f_unlink(const TCHAR *path);
+static FRESULT unit_f_rename(const TCHAR *from, const TCHAR *to);
+#define f_close unit_f_close
+#define f_unlink unit_f_unlink
+#define f_rename unit_f_rename
+
+/* Whether the Runner is there, for the checks its loads make first. */
+static bool runnerThere;
+static bool unit_isRunnerActive(void) { return runnerThere || emul_isRunnerActive(); }
+static uint8_t unit_hookVector(void) {
+  return runnerThere ? RUNNER_HOOK_VECTOR_VBL : emul_getRunnerAdvHookVector();
+}
+#define emul_isRunnerActive unit_isRunnerActive
+#define emul_getRunnerAdvHookVector unit_hookVector
+
+/* What the server does for the ST and for SELECT while it is busy, counted. */
+static unsigned stServed, selectPolled;
+static size_t writtenUnserved, mostUnserved; /* bytes written between two turns */
+static void unit_chandler_loop(void) {
+  stServed++;
+  writtenUnserved = 0;
+  chandler_loop();
+}
+static void unit_select_checkPushReset(void) {
+  selectPolled++;
+  select_checkPushReset();
+}
+#define chandler_loop unit_chandler_loop
+#define select_checkPushReset unit_select_checkPushReset
+
 #include "http_server.c"
+
+#undef chandler_loop
+#undef select_checkPushReset
+#undef f_write
+#undef f_close
+#undef f_unlink
+#undef f_rename
 
 #include "unit.h"
 
@@ -37,6 +88,9 @@ static char sent[70000];
 static size_t sentLen;
 static size_t unacked;
 static bool closed;
+static size_t owed;             /* arrived, room not given back yet */
+static bool receiving;          /* inside the server's receive callback */
+static unsigned roomInCallback; /* given back there, for an upload's data */
 
 static err_t unit_tcp_write(struct tcp_pcb *p, const void *data, u16_t len,
                             u8_t flags) {
@@ -57,6 +111,7 @@ static err_t unit_tcp_output(struct tcp_pcb *p) {
 }
 static err_t unit_tcp_close(struct tcp_pcb *p) {
   (void)p;
+  CHECK_INT(owed, 0); /* lwIP would send a reset, and the answer can be lost */
   closed = true;
   return ERR_OK;
 }
@@ -65,12 +120,50 @@ static void unit_tcp_abort(struct tcp_pcb *p) {
   closed = true;
 }
 static void unit_tcp_recved(struct tcp_pcb *p, u16_t len) {
-  (void)p;
-  (void)len;
+  const http_conn_t *c = p->callback_arg;
+  if (receiving && c != NULL && c->state == HC_STREAM_UPLOAD) roomInCallback++;
+  if (len > owed) CHECK_INT(len, owed);
+  owed -= len;
 }
 static u8_t unit_pbuf_free(struct pbuf *p) {
   (void)p;
   return 1;
+}
+
+static uint64_t cardRoom = UINT64_MAX;
+static int writeFails, closeFails, renameFails; /* how many calls will fail */
+static FIL *keptOpen;
+static FRESULT unit_f_close(FIL *file) {
+  if (closeFails > 0) {
+    closeFails--;
+    keptOpen = file;
+    return FR_DISK_ERR;
+  }
+  if (keptOpen == file) keptOpen = NULL;
+  return f_close(file);
+}
+static FRESULT unit_f_unlink(const TCHAR *path) {
+  return keptOpen != NULL ? FR_LOCKED : f_unlink(path);
+}
+static FRESULT unit_f_rename(const TCHAR *from, const TCHAR *to) {
+  if (renameFails > 0) {
+    renameFails--;
+    return FR_DISK_ERR;
+  }
+  return f_rename(from, to);
+}
+static FRESULT unit_f_write(FIL *file, const void *data, UINT size, UINT *written) {
+  if (writeFails > 0) {
+    writeFails--;
+    *written = 0;
+    return FR_DISK_ERR;
+  }
+  if (size > cardRoom) size = (UINT)cardRoom;
+  if (cardRoom != UINT64_MAX) cardRoom -= size;
+  *written = 0;
+  writtenUnserved += size;
+  if (writtenUnserved > mostUnserved) mostUnserved = writtenUnserved;
+  return size > 0 ? f_write(file, data, size, written) : FR_OK;
 }
 
 /* The client acknowledges all it was sent: room again, and the server's
@@ -90,6 +183,7 @@ static void connect_(void) {
   sentLen = 0;
   sent[0] = '\0';
   unacked = 0;
+  owed = 0;
   closed = false;
   if (srv_accept_cb(NULL, &pcb, ERR_OK) != ERR_OK) {
     fprintf(stderr, "the server did not accept the connection\n");
@@ -97,15 +191,21 @@ static void connect_(void) {
   }
 }
 
-/* Bytes arriving on the connection, as one segment. */
+/* Bytes arriving on the connection, as one segment. With no room for them the
+ * client waits for the main loop to give some back. */
 static void arrive(const void *data, size_t size) {
+  if (owed + size > TCP_WND) http_server_resumeUploads();
+  if (owed + size > TCP_WND) CHECK_INT(owed, 0); /* the upload would stand still */
+  owed += size;
   struct pbuf seg;
   memset(&seg, 0, sizeof(seg));
   seg.payload = (void *)data;
   seg.len = (u16_t)size;
   seg.tot_len = (u16_t)size;
   seg.ref = 1;
+  receiving = true;
   if (pcb.callback_arg != NULL) (void)srv_recv_cb(pcb.callback_arg, &pcb, &seg, ERR_OK);
+  receiving = false;
 }
 
 /* Until the server has closed: acknowledge, and let its main-loop work run. */
@@ -489,8 +589,6 @@ static void test_upload(void) {
 
   request("PUT /api/v1/gemdrive/files/NOLEN.TXT HTTP/1.1\r\nHost: x");
   CHECK_STR(error(), "411 length_required");
-  request("PUT /api/v1/gemdrive/files/HUGE.TXT HTTP/1.1\r\nHost: x\r\nContent-Length: 4194305");
-  CHECK_STR(error(), "413 payload_too_large");
   with_body("PUT", "/api/v1/gemdrive/files/NOPE/A.TXT", NULL, "x", 1);
   CHECK_STR(error(), "404 not_found");
   with_body("PUT", "/api/v1/gemdrive/files/SUB", NULL, "x", 1);
@@ -501,6 +599,304 @@ static void test_upload(void) {
   CHECK_STR(error(), "400 bad_path");
   CHECK(!on_card("/devops/NINECHAR.TXT"));
   CHECK_INT(connections(), 0);
+}
+
+/* A PUT of `size` bytes in segments, each byte told by its place in the file. */
+static uint8_t big_byte(size_t at) { return (uint8_t)(at ^ (at >> 8) ^ (at >> 16)); }
+static void put_big(const char *target, size_t size) {
+  char head[256];
+  static uint8_t piece[1460];
+  const int n = snprintf(head, sizeof(head),
+                         "PUT %s HTTP/1.1\r\nHost: x\r\nContent-Length: %lu\r\n\r\n",
+                         target, (unsigned long)size);
+  connect_();
+  arrive(head, (size_t)n);
+  for (size_t at = 0; at < size && sentLen == 0 && !closed;) {
+    size_t take = size - at < sizeof(piece) ? size - at : sizeof(piece);
+    for (size_t i = 0; i < take; i++) piece[i] = big_byte(at + i);
+    arrive(piece, take);
+    at += take;
+  }
+  finish();
+}
+
+/* One file may be larger than the ST's memory; what is loaded into that
+ * memory may not. */
+static void test_large_upload(void) {
+  const size_t size = 4u * 1024u * 1024u + 1u;
+  put_big("/api/v1/gemdrive/files/BIG.DAT", size);
+  CHECK_INT(status(), 201);
+  CHECK(has(body(), "\"size\":4194305"));
+  FIL f;
+  size_t at = 0, wrong = 0;
+  if (f_open(&f, "/devops/BIG.DAT", FA_READ) == FR_OK) {
+    static uint8_t back[4096];
+    UINT got = 0;
+    while (f_read(&f, back, sizeof(back), &got) == FR_OK && got > 0) {
+      for (UINT i = 0; i < got; i++) wrong += back[i] != big_byte(at + i);
+      at += got;
+    }
+    f_close(&f);
+    f_unlink("/devops/BIG.DAT");
+  }
+  CHECK_INT(at, size);
+  CHECK_INT(wrong, 0);
+
+  /* The limit itself is taken; one byte more is not. */
+  static const char most[] =
+      "PUT /api/v1/gemdrive/files/MOST.DAT HTTP/1.1\r\nHost: x\r\nContent-Length: 67108864\r\n\r\n";
+  connect_();
+  arrive(most, sizeof(most) - 1);
+  CHECK_INT(sentLen, 0);
+  CHECK(!closed);
+  if (!closed) (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK);
+  CHECK(!on_card("/devops/MOST.DAT"));
+  request("PUT /api/v1/gemdrive/files/HUGE.TXT HTTP/1.1\r\nHost: x\r\nContent-Length: 67108865");
+  CHECK_STR(error(), "413 payload_too_large");
+  CHECK(has(body(), "64 MB"));
+
+  /* Without an address, a length that is taken goes on to that error. */
+  runnerThere = true;
+  request("POST /api/v1/runner/adv/load HTTP/1.1\r\nHost: x\r\nContent-Length: 4194304");
+  CHECK_STR(error(), "400 bad_request");
+  CHECK(has(body(), "address"));
+  request("POST /api/v1/runner/adv/load HTTP/1.1\r\nHost: x\r\nContent-Length: 4194305");
+  CHECK_STR(error(), "413 payload_too_large");
+  CHECK(has(body(), "4 MB"));
+  runnerThere = false;
+  CHECK_INT(connections(), 0);
+}
+
+/* A window of data is several writes to the card, and the main loop waits for
+ * all of them: the upload has to serve the ST, and SELECT, in between. */
+static void test_upload_serves_st(void) {
+  const size_t size = 100000;
+  stServed = selectPolled = 0;
+  writtenUnserved = mostUnserved = 0;
+  put_big("/api/v1/gemdrive/files/SERVE.DAT", size);
+  CHECK_INT(status(), 201);
+  CHECK(mostUnserved <= HTTP_RESPONSE_BUF_BYTES);
+  CHECK(stServed >= size / HTTP_RESPONSE_BUF_BYTES);
+  CHECK_INT(selectPolled, stServed);
+  f_unlink("/devops/SERVE.DAT");
+}
+
+/* The radio's driver goes on for as long as packets keep coming, so room given
+ * back as the data arrives keeps the main loop away until the upload ends. It
+ * is given back from the main loop, and before the connection closes. */
+static void test_upload_waits_for_main_loop(void) {
+  static const char head[] =
+      "PUT /api/v1/gemdrive/files/WAIT.DAT HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n";
+  static const uint8_t data[4000];
+  roomInCallback = 0;
+  connect_();
+  arrive(head, sizeof(head) - 1);
+  CHECK_INT(owed, 0); /* only the data waits */
+  arrive(data, 1460);
+  arrive(data, 1460);
+  CHECK_INT(owed, 2920);
+  http_server_resumeUploads();
+  CHECK_INT(owed, 0);
+  http_server_resumeUploads(); /* once */
+  arrive(data, 1080); /* and the end, with no turn before the close */
+  CHECK_INT(owed, 1080);
+  finish();
+  CHECK_INT(status(), 201);
+  CHECK(closed);
+  put_big("/api/v1/gemdrive/files/WAIT.DAT?overwrite=1", 100000);
+  CHECK_INT(status(), 200);
+  CHECK_INT(roomInCallback, 0);
+  f_unlink("/devops/WAIT.DAT");
+
+  /* The other connection is served too. */
+  connect_();
+  struct tcp_pcb first = pcb;
+  tcp_arg(&pcb, NULL);
+  connect_();
+  CHECK_INT(connections(), 2);
+  arrive(head, sizeof(head) - 1);
+  arrive(data, 1460);
+  http_server_resumeUploads();
+  CHECK_INT(owed, 0);
+  (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK);
+  srv_err_cb(first.callback_arg, ERR_RST);
+  CHECK_INT(connections(), 0);
+
+  /* Closed half way: by the client, by the idle limit (unit_tcp_close looks at
+   * what is owed), and by lwIP, which has freed the connection by then. */
+  for (int how = 0; how < 3; how++) {
+    connect_();
+    arrive(head, sizeof(head) - 1);
+    arrive(data, 1460);
+    CHECK_INT(owed, 1460);
+    if (how == 0) {
+      (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK);
+    } else if (how == 1) {
+      sleep_ms(HTTP_IDLE_TIMEOUT_MS + 1000);
+      (void)srv_poll_cb(pcb.callback_arg, &pcb);
+    } else {
+      srv_err_cb(pcb.callback_arg, ERR_RST);
+    }
+    CHECK_INT(closed, how != 2);
+    http_server_resumeUploads();
+    CHECK_INT(owed, how != 2 ? 0 : 1460);
+    CHECK(!on_card("/devops/WAIT.DAT"));
+    CHECK_INT(connections(), 0);
+  }
+}
+
+/* A length that cannot be read is refused. Taken for 0, it emptied the file
+ * that an overwrite was to replace. */
+static void test_content_length(void) {
+  static const char *const bad[] = {"", "abc", "-1", "+5", "12x", "1 2", "0x10"};
+  char head[256];
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    snprintf(head, sizeof(head),
+             "PUT /api/v1/gemdrive/files/HELLO.TXT?overwrite=1 HTTP/1.1\r\nHost: x\r\n"
+             "Content-Length: %s", bad[i]);
+    request(head);
+    CHECK_STR(error(), "400 bad_request");
+    CHECK_STR(card_text("/devops/HELLO.TXT"), "hello");
+  }
+  /* Too large for 32 bits, and for 64: too large, not what is left of it. */
+  static const char *const huge[] = {"4294967295", "4294967296", "4294967297",
+                                     "18446744073709551617"};
+  for (size_t i = 0; i < sizeof(huge) / sizeof(huge[0]); i++) {
+    snprintf(head, sizeof(head),
+             "PUT /api/v1/gemdrive/files/HELLO.TXT?overwrite=1 HTTP/1.1\r\nHost: x\r\n"
+             "Content-Length: %s", huge[i]);
+    request(head);
+    CHECK_STR(error(), "413 payload_too_large");
+    CHECK_STR(card_text("/devops/HELLO.TXT"), "hello");
+  }
+  /* Two of them: which one the body follows cannot be known. */
+  static const char *const twice[] = {"x\r\nContent-Length: 5", "5\r\nContent-Length: x",
+                                      "5\r\nContent-Length: 6"};
+  for (size_t i = 0; i < sizeof(twice) / sizeof(twice[0]); i++) {
+    snprintf(head, sizeof(head),
+             "PUT /api/v1/gemdrive/files/HELLO.TXT?overwrite=1 HTTP/1.1\r\nHost: x\r\n"
+             "Content-Length: %s", twice[i]);
+    request_body(head, "12345", 5);
+    CHECK_STR(error(), "400 bad_request");
+    CHECK_STR(card_text("/devops/HELLO.TXT"), "hello");
+  }
+  request_body("PUT /api/v1/gemdrive/files/SPACES.TXT HTTP/1.1\r\nHost: x\r\n"
+               "Content-Length: \t 005 \t", "12345", 5);
+  CHECK_INT(status(), 201);
+  CHECK_STR(card_text("/devops/SPACES.TXT"), "12345");
+  f_unlink("/devops/SPACES.TXT");
+  CHECK_INT(connections(), 0);
+}
+
+/* The card fills up half way: the client is told so, and the card is left as
+ * it was, for a new file and for one that was to be replaced. */
+static void test_card_full(void) {
+  cardRoom = 100000;
+  put_big("/api/v1/gemdrive/files/FULL.DAT", 200000);
+  CHECK_STR(error(), "500 disk_error");
+  CHECK(has(body(), "card is full"));
+  CHECK(!on_card("/devops/FULL.DAT"));
+  CHECK_INT(connections(), 0);
+
+  cardRoom = 100000;
+  put_big("/api/v1/gemdrive/files/HELLO.TXT?overwrite=1", 200000);
+  CHECK_STR(error(), "500 disk_error");
+  CHECK(has(body(), "card is full"));
+  CHECK_STR(card_text("/devops/HELLO.TXT"), "hello");
+  CHECK(!on_card("/devops/UPLOAD~0.TMP"));
+  CHECK_INT(connections(), 0);
+
+  /* Full with the bytes that came with the headers. */
+  cardRoom = 2;
+  static const char head[] =
+      "PUT /api/v1/gemdrive/files/FULL.DAT HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+  connect_();
+  arrive(head, sizeof(head) - 1);
+  finish();
+  CHECK_STR(error(), "500 disk_error");
+  CHECK(has(body(), "card is full"));
+  CHECK(!on_card("/devops/FULL.DAT"));
+
+  /* With room again, the next upload is taken. */
+  cardRoom = UINT64_MAX;
+  put_big("/api/v1/gemdrive/files/FULL.DAT", 200000);
+  CHECK_INT(status(), 201);
+  f_unlink("/devops/FULL.DAT");
+  CHECK_INT(connections(), 0);
+}
+
+/* The card fails in the middle of an upload or at its end: an error that says
+ * what is left on the card, and a server that takes the next upload. */
+static void test_card_fault(void) {
+  static const char *const targets[] = {"/api/v1/gemdrive/files/FAULT.DAT",
+                                        "/api/v1/gemdrive/files/HELLO.TXT?overwrite=1"};
+  for (int over = 0; over < 2; over++) {
+    writeFails = 1;
+    put_big(targets[over], 5000);
+    CHECK_INT(writeFails, 0);
+    CHECK_STR(error(), "500 disk_error");
+    CHECK(has(body(), "partial upload removed"));
+    CHECK(!has(body(), "full"));
+
+    closeFails = 1;
+    put_big(targets[over], 5000);
+    CHECK_INT(closeFails, 0);
+    CHECK_STR(error(), "500 disk_error");
+    CHECK(has(body(), "partial upload removed"));
+    CHECK(keptOpen == NULL);
+
+    /* A client that goes away, and the card fails while cleaning up. */
+    char head[256];
+    snprintf(head, sizeof(head), "PUT %s HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello",
+             targets[over]);
+    connect_();
+    arrive(head, strlen(head));
+    closeFails = 1;
+    (void)srv_recv_cb(pcb.callback_arg, &pcb, NULL, ERR_OK);
+    CHECK(keptOpen == NULL);
+
+    CHECK(!on_card("/devops/FAULT.DAT"));
+    CHECK(!on_card("/devops/UPLOAD~0.TMP"));
+    CHECK_STR(card_text("/devops/HELLO.TXT"), "hello");
+    CHECK_INT(connections(), 0);
+  }
+
+  /* A card that keeps failing: nothing is said to be removed that was not. */
+  for (writeFails = 0; writeFails < 2; writeFails++) {
+    const int during = writeFails;
+    closeFails = 100;
+    put_big(targets[0], 5000);
+    CHECK_STR(error(), "500 disk_error");
+    CHECK(has(body(), during ? "f_write failed" : "f_close failed"));
+    CHECK(has(body(), "left on the card"));
+    CHECK(!has(body(), "removed"));
+    CHECK(on_card("/devops/FAULT.DAT"));
+    closeFails = 0;
+    if (keptOpen != NULL) f_close(keptOpen);
+    keptOpen = NULL;
+    f_unlink("/devops/FAULT.DAT");
+    writeFails = during;
+  }
+  writeFails = 0;
+
+  /* The old file is gone and the new one cannot take its name: it is the only
+   * copy, so it stays, and the answer says where. */
+  put_big("/api/v1/gemdrive/files/FAULT.DAT", 10);
+  CHECK_INT(status(), 201);
+  renameFails = 1;
+  put_big("/api/v1/gemdrive/files/FAULT.DAT?overwrite=1", 5000);
+  CHECK_STR(error(), "500 disk_error");
+  CHECK(has(body(), "temporary name"));
+  FILINFO info;
+  memset(&info, 0, sizeof(info));
+  CHECK_INT(f_stat("/devops/UPLOAD~0.TMP", &info), FR_OK);
+  CHECK_INT(info.fsize, 5000);
+  f_unlink("/devops/UPLOAD~0.TMP");
+  CHECK_INT(connections(), 0);
+
+  put_big("/api/v1/gemdrive/files/FAULT.DAT", 5000);
+  CHECK_INT(status(), 201);
+  f_unlink("/devops/FAULT.DAT");
 }
 
 static void test_delete_rename(void) {
@@ -831,6 +1227,12 @@ int main(int argc, char **argv) {
   test_listing();
   test_download();
   test_upload();
+  test_large_upload();
+  test_upload_serves_st();
+  test_upload_waits_for_main_loop();
+  test_content_length();
+  test_card_full();
+  test_card_fault();
   test_delete_rename();
   test_folders();
   test_rom4();

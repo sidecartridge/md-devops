@@ -24,7 +24,7 @@ release build they fall back to prompts.
 
 Limits that follow known bugs, raise them when those bugs are fixed:
     uploads stay at 256 KB  (for run time, not a bug: uploads work up to the
-                             4 MB cap)
+                             64 MB cap)
     no folder creation      (mkdir panics on cards with big clusters)
     downloads stay at 256 KB (uploads are how the test file gets onto the card)
 """
