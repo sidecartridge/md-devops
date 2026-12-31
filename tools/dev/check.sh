@@ -10,7 +10,9 @@
 #                              GDTEST and CONTERM on an ST, an STE and a Mega
 #                              STE under [U] and [G], and LOADTEST and GDTEST
 #                              on TOS 1.00 and 1.02; the first three on a
-#                              Falcon; the RAM of an ST with 512 KB and 2 MB;
+#                              Falcon, the first two on a TT; the menu of a
+#                              Falcon that starts in ST medium; the RAM of an
+#                              ST with 512 KB and 2 MB;
 #                              IOSTRESS with a Runner command repeated beside it;
 #                              every byte value on the debug channel (DBGBYTES)
 #
@@ -102,7 +104,10 @@ if [ "$quick" -eq 0 ]; then
   step "Falcon under [U]" \
     emu --machine falcon --run "$L@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
   step "Falcon with 14 MB" emu --machine falcon14
+  step "Falcon that starts in ST medium" emu --machine falconmed
   step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0" --run "$G@0" --run "$C@0"
+  step "TT under [U]" emu --machine tt --run "$L@0" --run "$G@0"
+  step "TT under [G]" emu --machine tt --mode g --run "$L@0" --run "$G@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \
         --run-timeout 500 --timeout 1000

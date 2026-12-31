@@ -5,7 +5,8 @@
  * that everything DevOps sends afterwards goes out as it would on a Falcon
  * where TOS's flag is missing. A reset puts TOS's table back. Before it ends
  * it sends "ABCDEFGH" in the older form and in the even one. Nothing is
- * written to disk. Exit code: 0 done, 2 not a 68030, 3 no page descriptor.
+ * written to disk. Exit code: 0 done, 2 not a 68030, 3 no page descriptor,
+ * 4 the flag is still there.
  */
 #include <mint/osbind.h>
 
@@ -77,7 +78,9 @@ int main(void) {
   }
   hex("NOFLAG: descriptor at ", (unsigned long)desc);
   hex("was ", dval);
-  hex("now ", (unsigned long)Supexec(clear_flag));
+  dval = (unsigned long)Supexec(clear_flag);
+  hex("now ", dval);
+  if (dval & CI) return 4;
   out("NOFLAG: cleared until a reset\r\n");
   return 0;
 }
