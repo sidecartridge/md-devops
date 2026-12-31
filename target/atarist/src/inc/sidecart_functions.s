@@ -59,29 +59,35 @@ clear_caches:
 ; turned off. So the senders below start with bsr cartridge_guard: on a
 ; 68030 the rest of the sender runs with TT0 (its transparent translation
 ; register 0) making all data reads of $00xxxxxx uncached, whatever the MMU's
-; tables say. Then the caller's TT0 is put back and the data cache emptied, so
-; that the answer is read from the cartridge. Only a 68030 has the register: the
-; _CPU cookie tells it, _MCH does not (a Falcon can have a 68060).
+; tables say. The data cache is emptied before the first read, since TT0 does not
+; stop it answering from a copy it already has (a program's debug bytes leave
+; them, and a command was lost and sent again), and once more after the caller's
+; TT0 is back, so that the answer is read from the cartridge. Only a 68030 has
+; the register: the _CPU cookie tells it, _MCH does not (a Falcon can have a
+; 68060).
 ; Changes d7 and a0, which the senders do not take from their callers.
 ; DEVOPS.ACC sends in user mode, where none of this can run: it assembles the
 ; senders without the guard and does the same around its traffic.
 cartridge_guard:
     bsr.s cpu_type
     cmp.w #30, d7
-    bne.s .guard_done
+    bne.s guard_done
     move.l (sp)+, a0                    ; the rest of the sender
     subq.l #4, sp
     dc.w $f017, $0a00                   ; pmove tt0, (sp)
     move.l #$00008614, -(sp)            ; enabled, cache inhibit, reads only, data
     dc.w $f017, $0800                   ; pmove (sp), tt0
     addq.l #4, sp
+    bsr.s empty_data_cache
     jsr (a0)
     dc.w $f017, $0800                   ; pmove (sp), tt0: the caller's
     addq.l #4, sp
+; A 68030 only. Changes d7.
+empty_data_cache:
     dc.w $4e7a, $7002                   ; movec cacr, d7
     or.w #$0800, d7                     ; CD: clear the data cache
     dc.w $4e7b, $7002                   ; movec d7, cacr
-.guard_done:
+guard_done:
     rts
 
 ; The _CPU cookie in d7 (30 for a 68030), 0 on a 68000 or without the cookie.

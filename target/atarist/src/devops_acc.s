@@ -367,8 +367,8 @@ do_cd:
 ; A Mega STE's cache answers the cartridge's reads from copies it made
 ; before, and the command channel breaks with it on, as it is on a desktop
 ; set up to run fast. cache_off turns it off while the accessory talks to
-; the cartridge, and cache_back turns it on again if it was; a program the
-; accessory starts runs between the two. The RP says which machine this
+; the cartridge, and cache_back turns it on again if it was, also before a
+; program the accessory starts. The RP says which machine this
 ; is, from the boot: no other has the register.
 ; On a 68030 the same pair does what cartridge_guard (sidecart_functions.s)
 ; does inside the senders of the other modules, which run in supervisor mode.
@@ -426,6 +426,7 @@ cache_off_super:
 	lea	guard_tt0, a0
 	dc.w	$f010, $0800			; pmove (a0), tt0
 	st	guard_set
+	bsr	empty_data_cache		; its old copies would still answer
 .no_guard:
 	move.l	(sp)+, d7
 	rts
@@ -440,9 +441,9 @@ cache_back_super:
 	clr.b	guard_set
 	lea	guard_saved, a0
 	dc.w	$f010, $0800			; pmove (a0), tt0
-	dc.w	$4e7a, $0002			; movec cacr, d0
-	or.w	#$0800, d0			; the data cache's old copies go
-	dc.w	$4e7b, $0002			; movec d0, cacr
+	move.l	d7, -(sp)
+	bsr	empty_data_cache
+	move.l	(sp)+, d7
 .not_set:
 	rts
 
