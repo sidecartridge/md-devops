@@ -301,8 +301,8 @@ alone it answers `checked_in: false` until the ST is reset.
 | `tos.pal` | Bit 0 of `os_conf`: `true` for a PAL TOS, `false` for NTSC. |
 | `tos` | `null` if the ST checked in but its TOS details did not arrive (they are sent right after, in a command of their own). |
 | `phystop` | `_phystop` (`$42E`): the top of ST RAM as TOS sees it. |
-| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`), without the second bank when `phystop` is where the first one ends (512 KB, 2 MB); `null` when the configuration is not one the firmware knows. |
-| `phystop_mismatch` | `true` when `phystop` and `ram_kb` disagree, the sign of a program that lowered `_phystop` and survived a warm reset (the menu shows `(!)`): power-cycle the ST. |
+| `ram_kb` | RAM decoded from the MMU's bank configuration (`$FFFF8001`), without the second bank when `phystop` is where the first one ends (512 KB, 2 MB). On a TT and a Falcon, where that register does not give the size, the ST RAM up to `phystop`. `null` when the configuration is not one the firmware knows. |
+| `phystop_mismatch` | `true` when `phystop` and `ram_kb` disagree, the sign of a program that lowered `_phystop` and survived a warm reset (the menu shows `(!)`): power-cycle the ST. Always `false` on a TT and a Falcon. |
 | `screen_base` | The screen's address (XBIOS `Logbase`) at boot. |
 
 **`curl`**:

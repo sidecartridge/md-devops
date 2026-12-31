@@ -101,6 +101,7 @@ if [ "$quick" -eq 0 ]; then
   step "ST with 2 MB" emu --machine st2m
   step "Falcon under [U]" \
     emu --machine falcon --run "$L@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
+  step "Falcon with 14 MB" emu --machine falcon14
   step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0" --run "$G@0" --run "$C@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \
