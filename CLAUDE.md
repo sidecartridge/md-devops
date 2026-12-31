@@ -48,7 +48,7 @@ The top-level `./build.sh` also re-pins SDK submodules and rebuilds the full RP 
 
 ### CI / release
 - `.github/workflows/build.yml` runs the CLI's and the firmware's unit tests (job `tests`: the host build, with `libslirp-dev` and `libglib2.0-dev`, the `emu/emumd` submodule and pico-sdk's lwIP; no ARM toolchain or Docker), and builds `pico_w` `release` and `debug` on PR with ARM GNU Toolchain 14.2.rel1, writes a size report to the job summary (`.github/scripts/firmware_size_report.py`) and uploads the firmware with `rp.elf` and its map.
-- `.github/workflows/release.yml` triggers on `v*` tags: builds `release`, attaches UF2 + JSON (plus `rp.elf` and its map) to the GitHub Release, uploads UF2 + JSON to `s3://atarist.sidecartridge.com/`.
+- `.github/workflows/release.yml` triggers on `v*` tags: builds `release`, attaches UF2 + JSON (plus `rp.elf` and its map) to the GitHub Release, uploads UF2 + JSON to `s3://atarist.sidecartridge.com/`; the JSON's `binary` (`desc/app.json`) points to the GitHub Release's UF2, not to S3's.
 - `make tag` tags HEAD with the contents of `version.txt` and pushes the tag (which triggers release).
 - `upload_s3.sh <file>` is a manual one-off uploader; needs `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
 

@@ -15,7 +15,7 @@
     "MegaST",
     "MegaSTE"
   ],
-  "binary": "https://atarist.sidecartridge.com/<APP_UUID>-<APP_VERSION>.uf2",
+  "binary": "https://github.com/sidecartridge/md-devops/releases/download/<APP_VERSION>/<APP_UUID>-<APP_VERSION>.uf2",
   "md5": "<BINARY_MD5_HASH>",
   "version": "<APP_VERSION>"
 }
