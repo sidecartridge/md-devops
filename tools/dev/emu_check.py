@@ -12,6 +12,8 @@ reachable from this computer and checks, in order:
   machine    GET /api/v1/system/machine names the machine and the TOS it
              booted, as the TOS image's own OS header says, and its RAM
              agrees with _phystop
+  menu       the setup menu fills the screen (menu.png): a Falcon's own modes
+             showed it squeezed into the top of it, and unreadable
   upload     a file of many TCP windows arrives on the card whole
   runner     the boot countdown has started the Runner on the ST
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
@@ -50,6 +52,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import zlib
 from pathlib import Path
 
 DEV = Path(__file__).resolve().parent
@@ -93,6 +96,45 @@ def tos_header(image: Path) -> dict:
     return {"version": f"{version >> 8:X}.{version & 0xFF:02X}",
             "date": f"{date & 0xFFFF:04X}-{date >> 24:02X}-{(date >> 16) & 0xFF:02X}",
             "country": conf >> 1, "pal": bool(conf & 1)}
+
+
+def lowest_ink(png: Path) -> float:
+    """How far down a screenshot the lowest row with black and white in it is,
+    from 0 to 1, without Hatari's status bar."""
+    data, pos, idat, plte = png.read_bytes(), 8, b"", b""
+    while pos < len(data):
+        size, kind = struct.unpack_from(">I4s", data, pos)
+        body = data[pos + 8:pos + 8 + size]
+        if kind == b"IHDR":
+            width, height, depth, colour = struct.unpack_from(">IIBB", body)
+        elif kind == b"PLTE":
+            plte = body
+        elif kind == b"IDAT":
+            idat += body
+        pos += size + 12
+    if depth != 8 or colour not in (2, 3, 6):
+        raise ValueError(f"PNG depth {depth}, colour type {colour}")
+    bpp = {2: 3, 3: 1, 6: 4}[colour]
+    raw, stride, prev, lowest = zlib.decompress(idat), width * bpp, None, 0
+    bottom = height - 40  # the status bar
+    prev = bytearray(stride)
+    for y in range(bottom):
+        at = y * (stride + 1)
+        how, row = raw[at], bytearray(raw[at + 1:at + 1 + stride])
+        for i in range(stride if how else 0):
+            a = row[i - bpp] if i >= bpp else 0
+            b, c = prev[i], prev[i - bpp] if i >= bpp else 0
+            if how == 4:
+                p = a + b - c
+                a = min((a, b, c), key=lambda v: abs(p - v))
+            row[i] = (row[i] + (0, a, b, (a + b) // 2, a)[how]) & 0xFF
+        prev = row
+        pixels = {bytes(row[i:i + bpp][:3]) for i in range(0, stride, bpp)}
+        if colour == 3:
+            pixels = {plte[3 * p[0]:3 * p[0] + 3] for p in pixels}
+        if b"\0\0\0" in pixels and any(min(p) > 200 for p in pixels):
+            lowest = y
+    return lowest / bottom
 
 
 # ST keyboard scancodes of the letters, for keys on the setup menu.
@@ -255,6 +297,7 @@ class Run:
         if not self.record("http", ok, f"port {self.port}"):
             return
         self.check_machine()
+        self.check_menu()
         self.check_upload()
         if self.args.mode == "g":
             # The menu is up once the app loop runs; [G] before the countdown.
@@ -327,6 +370,24 @@ class Run:
         self.record("machine", not problems, "; ".join(problems) or
                     f"{got.get('machine')}, TOS {tos.get('version')} of {tos.get('date')}, "
                     f"country {tos.get('country')}, {'PAL' if tos.get('pal') else 'NTSC'}")
+
+    def check_menu(self):
+        """The ST has checked in: the menu follows the start-up message. Looked
+        for until a mode starts, whose screen may be full too."""
+        depth = 0.0
+        for _ in range(8):
+            time.sleep(0.5)
+            self.hatari("hatari-shortcut screenshot")
+            time.sleep(0.5)
+            log = self.log.read_text(errors="replace")
+            shots = sorted(self.work.glob("grab*.png"))
+            if any(f"Sending command: 0000000{n}" in log for n in (4, 5, 6)):
+                break
+            if shots:
+                depth = lowest_ink(shots[-1].rename(self.work / "menu.png"))
+            if depth > 0.6:
+                break
+        self.record("menu", depth > 0.6, f"down to {depth:.0%} of the screen")
 
     def reset(self):
         if not self.args.reset:
