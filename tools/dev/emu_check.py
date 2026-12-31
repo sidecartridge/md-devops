@@ -67,9 +67,9 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, an ST with one bank of 512 KB or 2 MB, and a Falcon with 1 and
-# 14 MB, checked on request (--machine st100 / st102 / st512 / st2m / falcon /
-# falcon14), not by "all".
+# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB,
+# and a TT, checked on request (--machine st100 / st102 / st512 / st2m /
+# falcon / falcon14 / tt), not by "all".
 EXTRA_MACHINES = {
     "st100": ("st", "emu/tos/tos100uk.img"),
     "st102": ("st", "emu/tos/tos102uk.img"),
@@ -77,6 +77,7 @@ EXTRA_MACHINES = {
     "st2m": ("st", "emu/tos/tos104uk.img"),
     "falcon": ("falcon", "emu/tos/tos404.img"),
     "falcon14": ("falcon", "emu/tos/tos404.img"),
+    "tt": ("tt", "emu/tos/tos306uk.img"),
 }
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
@@ -86,7 +87,7 @@ FIRST_PORT = 8080
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
 EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
                     "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
-                    "falcon": "falcon", "falcon14": "falcon"}
+                    "falcon": "falcon", "falcon14": "falcon", "tt": "tt"}
 
 
 def tos_header(image: Path) -> dict:
