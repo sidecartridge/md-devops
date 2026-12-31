@@ -329,9 +329,11 @@ start_rom_code:
 ; shows, and a5 keeps what to put back (menu_leave), 0 for nothing. It
 ; survives the sends and the TOS calls. After Neil Rackett's change for the
 ; app template.
-	suba.l a5, a5
 	get_rez
-	cmp.w #MCH_FALCON, HARDWARE_TYPE_ADDR
+	move.l a5, d1				; _MCH, from gemdrive_handshake
+	suba.l a5, a5
+	swap d1
+	subq.w #MCH_FALCON, d1
 	bne.s .rez_known
 	move.w d0, d3
 	move.l #$0058FFFF, -(sp)	; VsetMode(-1): the mode. Getrez knows only the
@@ -565,6 +567,7 @@ gemdrive_handshake:
 	bne.s	.hs_machine
 	bclr	#0, MEGASTE_SPEED_CACHE_REG.w
 .hs_machine:
+	move.l	d6, a5				; for the menu: it cannot wait for the RP
 
 	; Logbase (XBIOS fn 2) → d0.l = screen base
 	move.w #2, -(sp)
