@@ -9,7 +9,8 @@
 #   3. tools/dev/emu_check.py  the ST's test programs in EmuMD: LOADTEST,
 #                              GDTEST and CONTERM on an ST, an STE and a Mega
 #                              STE under [U] and [G], and LOADTEST and GDTEST
-#                              on TOS 1.00 and 1.02; the RAM of an ST with 512 KB and 2 MB;
+#                              on TOS 1.00 and 1.02; the first three on a
+#                              Falcon; the RAM of an ST with 512 KB and 2 MB;
 #                              IOSTRESS with a Runner command repeated beside it;
 #                              every byte value on the debug channel (DBGBYTES)
 #
@@ -98,6 +99,9 @@ if [ "$quick" -eq 0 ]; then
   step "TOS 1.02" emu --machine st102 --run "$L@0" --run "$L@0" --run "$G@0"
   step "ST with 512 KB" emu --machine st512
   step "ST with 2 MB" emu --machine st2m
+  step "Falcon under [U]" \
+    emu --machine falcon --run "$L@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
+  step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0" --run "$G@0" --run "$C@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \
         --run-timeout 500 --timeout 1000

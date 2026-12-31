@@ -64,13 +64,14 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, and an ST with one bank of 512 KB or 2 MB, checked on request
-# (--machine st100 / st102 / st512 / st2m), not by "all".
+# Older TOS, an ST with one bank of 512 KB or 2 MB, and a Falcon, checked on
+# request (--machine st100 / st102 / st512 / st2m / falcon), not by "all".
 EXTRA_MACHINES = {
     "st100": ("st", "emu/tos/tos100uk.img"),
     "st102": ("st", "emu/tos/tos102uk.img"),
     "st512": ("st", "emu/tos/tos104uk.img"),
     "st2m": ("st", "emu/tos/tos104uk.img"),
+    "falcon": ("falcon", "emu/tos/tos404.img"),
 }
 MEMSIZE = {"st512": "0", "st2m": "2"}  # Hatari's --memsize in MB; 0: 512 KB
 RAM_KB = {"st512": 512, "st2m": 2048}  # what system/machine should then say
@@ -78,7 +79,8 @@ FIRST_PORT = 8080
 # The family GET /api/v1/system/machine should name for each (Hatari sets
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
 EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
-                    "st100": "st", "st102": "st", "st512": "st", "st2m": "st"}
+                    "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
+                    "falcon": "falcon"}
 
 
 def tos_header(image: Path) -> dict:
@@ -124,9 +126,9 @@ class Run:
         return subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
-    def stop(self, proc):
+    def stop(self, proc, wait=15):
         try:
-            proc.wait(timeout=15)
+            proc.wait(timeout=wait)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
@@ -194,7 +196,7 @@ class Run:
         # Seed: the firmware's first run writes its settings to flash.
         seed = self.mdfw_run(300, self.work / "seed.log", [f"flash={self.flash}"],
                              timeout=180)
-        self.stop(seed)
+        self.stop(seed, 120)  # a Falcon takes longer than the others
         if not self.flash.exists():
             return self.record("seed", False, "no flash written")
         self.flash.write_bytes(md_settings.set_values(

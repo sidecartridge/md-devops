@@ -642,18 +642,31 @@ gemdrive_install:
 	; the zone, then the zone itself, which then belongs to the initial
 	; process for good, and free what was below. GEMDOS hands out the
 	; lowest free memory that fits, so this finds the zone when it sits
-	; in the largest free block, ending at _memtop. Otherwise, as when
-	; [R] puts it outside GEMDOS's memory, everything is given back.
+	; in the largest free block. Otherwise, as when [R] puts it outside
+	; GEMDOS's memory, everything is given back.
+	; Where that block is comes from taking it once, not from _memtop: on a
+	; Falcon _memtop is the end of the RAM, above the screen, and the pool
+	; ends below it. The zone stayed free there, and a program started by
+	; another one was given it: clearing its memory erased GEMDRIVE.
 	move.l d0, d5				; d5 = zone start
 	move.l d1, d6				; d6 = the _memtop to publish
 	moveq #0, d7				; d7 = the block below, once taken
-	move.l memtop.w, d3			; d3 = top of GEMDOS's pool
 	move.l #-1, -(sp)
 	move.w #Malloc, -(sp)
 	trap #1
 	addq.l #6, sp				; d0 = largest free block
-	move.l d3, d4
-	sub.l d0, d4				; d4 = its start, if it ends at the top
+	move.l d0, d3
+	move.l d3, -(sp)
+	move.w #Malloc, -(sp)
+	trap #1
+	addq.l #6, sp
+	move.l d0, d4				; d4 = its start
+	beq.s .gd_reserved
+	add.l d4, d3				; d3 = its end
+	move.l d4, -(sp)
+	move.w #Mfree, -(sp)
+	trap #1
+	addq.l #6, sp
 	cmp.l d4, d5
 	bcs.s .gd_reserved			; zone below it: not GEMDOS's
 	move.l d5, d0
