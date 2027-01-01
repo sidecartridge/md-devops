@@ -256,7 +256,8 @@ a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, 
 value on the debug channel (`DBGBYTES.TOS`), and `IOSTRESS.TOS` with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
 first, so it needs Docker (`stcmd`) and EmuMD's Hatari, and leaves `target_firmware.h` with a new
 build time, as every build does. Like `emu_check.py` and `smoke.py` it is this app's own, not one of
-the portable tools. What it cannot check is the device's own: `smoke.py`.
+the portable tools. It also runs `LOADTEST.TOS` on a TT with TT RAM. What it cannot check is the
+device's own: `smoke.py`.
 
 ## Other tools
 

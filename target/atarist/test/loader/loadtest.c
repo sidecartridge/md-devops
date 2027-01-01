@@ -31,6 +31,12 @@
  *   st-ram     a program whose flags do not ask for TT RAM is loaded in ST RAM,
  *              where the screen and the DMA can reach it (a TT, or a Falcon
  *              with an accelerator, may have both)
+ *   tt-ram     a program whose flags ask for TT RAM is loaded there, when
+ *              there is any: one too big for the ST RAM did not start
+ *   tt-short   the same with a BSS that the TT RAM left has no room for: it is
+ *              loaded in ST RAM
+ *   tt-malloc  a program whose flags ask for it gets its own Mallocs from TT
+ *              RAM: one in ST RAM, and one that only fell back there
  *   no-memory  with all free memory taken, Pexec answers ENSMEM (-39)
  *   mem-kept   after all that, the largest free block is what it was
  *
@@ -129,26 +135,43 @@ static int make_prg(const char *name, unsigned long tsize, unsigned long bsize,
   return 1;
 }
 
-/* A program that ends with $42 plus the top byte of the address it runs at,
- * which is 0 in ST RAM: lea *(pc),a0; move.l a0,d0; swap d0; lsr.w #8,d0;
- * add.w #$42,d0; move.w d0,-(sp); move.w #$4C,-(sp); trap #1. */
-static int make_where(const char *name) {
-  static const unsigned char code[22] = {
-      0x41, 0xFA, 0xFF, 0xFE, 0x20, 0x08, 0x48, 0x40, 0xE0, 0x48, 0xD0,
-      0x7C, 0x00, 0x42, 0x3F, 0x00, 0x3F, 0x3C, 0x00, 0x4C, 0x4E, 0x41};
+/* A program of nothing but `code`. */
+static int make_ending(const char *name, unsigned long flags, unsigned long bsize,
+                       const unsigned char *code, unsigned long size) {
   unsigned char h[28];
-  long fd, i;
+  long fd;
+  int i;
   for (i = 0; i < 28; i++) h[i] = 0;
   be16(h, 0x601A);
-  be32(h + 2, sizeof(code));
+  be32(h + 2, size);
+  be32(h + 10, bsize);
+  be32(h + 22, flags);
   fd = Fcreate(name, 0);
   if (fd < 0) return 0;
   Fwrite((short)fd, 28, h);
-  Fwrite((short)fd, sizeof(code), (void *)code);
+  Fwrite((short)fd, size, (void *)code);
   for (i = 0; i < 4; i++) h[i] = 0; /* no fixups */
   Fwrite((short)fd, 4, h);
   Fclose((short)fd);
   return 1;
+}
+
+/* A program that ends with $42 plus the top byte of the address it runs at,
+ * which is 0 in ST RAM: lea *(pc),a0; move.l a0,d0; swap d0; lsr.w #8,d0;
+ * add.w #$42,d0; move.w d0,-(sp); move.w #$4C,-(sp); trap #1. */
+static int make_where(const char *name, unsigned long flags, unsigned long bsize) {
+  static const unsigned char code[22] = {
+      0x41, 0xFA, 0xFF, 0xFE, 0x20, 0x08, 0x48, 0x40, 0xE0, 0x48, 0xD0,
+      0x7C, 0x00, 0x42, 0x3F, 0x00, 0x3F, 0x3C, 0x00, 0x4C, 0x4E, 0x41};
+  return make_ending(name, flags, bsize, code, sizeof(code));
+}
+
+/* The same with the address Malloc(1000) gives it, 0 in ST RAM or for none. */
+static int make_mallocs(const char *name, unsigned long flags, unsigned long bsize) {
+  static const unsigned char code[28] = {
+      0x2F, 0x3C, 0x00, 0x00, 0x03, 0xE8, 0x3F, 0x3C, 0x00, 0x48, 0x4E, 0x41, 0x48, 0x40,
+      0xE0, 0x48, 0xD0, 0x7C, 0x00, 0x42, 0x3F, 0x00, 0x3F, 0x3C, 0x00, 0x4C, 0x4E, 0x41};
+  return make_ending(name, flags, bsize, code, sizeof(code));
 }
 
 /* A program that checks its own relocation and its BSS. Its text is
@@ -262,7 +285,9 @@ int main(void) {
       !make_big("LT7.PRG", 90000L, 0, 0, 4) ||
       !make_big("LT8.PRG", 0, 70000L, 0, 4) ||
       !make_big("LT9.PRG", 1000L, 0, 70000L, 4) ||
-      !make_big("LTA.PRG", 1000L, 0, 0, 200000L) || !make_where("LTC.PRG")) {
+      !make_big("LTA.PRG", 1000L, 0, 0, 200000L) || !make_where("LTC.PRG", 0, 0) ||
+      !make_where("LTD.PRG", 7, 0) || !make_where("LTE.PRG", 7, 200000L) ||
+      !make_mallocs("LTF.PRG", 4, 0) || !make_mallocs("LTG.PRG", 7, 200000L)) {
     out("FAIL cannot write the test programs\n");
     return 99;
   }
@@ -292,6 +317,23 @@ int main(void) {
   r = run("LTC.PRG");
   check("st-ram", r == 0x42, "returned", r);
   {
+    /* Mxalloc(-1, 1) is the largest block of TT RAM, from GEMDOS 0.25 on. TT
+     * RAM starts at $01000000. */
+    int tt = (unsigned short)Sversion() >= 0x1900 && (long)Mxalloc(-1L, 1) > 0;
+    r = run("LTD.PRG");
+    check("tt-ram", r == (tt ? 0x43 : 0x42), tt ? "with TT RAM returned" : "returned", r);
+    {
+      /* TOS gives TT RAM only while it has 128 KB of it. */
+      void *rest = tt ? (void *)Mxalloc((long)Mxalloc(-1L, 1) - 150000L, 1) : 0;
+      r = run("LTE.PRG");
+      check("tt-short", r == 0x42, "returned", r);
+      r = run("LTF.PRG");
+      if (r == (tt ? 0x43 : 0x42)) r = run("LTG.PRG");
+      check("tt-malloc", r == (tt ? 0x43 : 0x42), "returned", r);
+      if (rest) Mfree(rest);
+    }
+  }
+  {
     /* Every block, not only the largest: with TT RAM that one is there, and
      * the ST RAM was left for the program. */
     static void *blocks[32];
@@ -319,6 +361,10 @@ int main(void) {
   Fdelete("LTA.PRG");
   Fdelete("LTB.PRG");
   Fdelete("LTC.PRG");
+  Fdelete("LTD.PRG");
+  Fdelete("LTE.PRG");
+  Fdelete("LTF.PRG");
+  Fdelete("LTG.PRG");
   out("LOADTEST: ");
   outnum(failures);
   out(" failed\n");

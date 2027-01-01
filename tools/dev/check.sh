@@ -13,6 +13,7 @@
 #                              SCRMODE on a Falcon, the first two on a TT; the menu of a
 #                              Falcon that starts in ST medium; the RAM of an
 #                              ST with 512 KB and 2 MB;
+#                              LOADTEST on a TT with TT RAM;
 #                              IOSTRESS with a Runner command repeated beside it;
 #                              every byte value on the debug channel (DBGBYTES)
 #
@@ -113,6 +114,7 @@ if [ "$quick" -eq 0 ]; then
     emu --machine falcon --mode g --menu-keys r2. --run "$S@5" --run "$L@0" --run "$G@0"
   step "TT under [U]" emu --machine tt --run "$L@0" --run "$G@0"
   step "TT under [G]" emu --machine tt --mode g --run "$L@0" --run "$G@0"
+  step "TT with TT RAM" emu --machine ttram --run "$L@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \
         --run-timeout 500 --timeout 1000
