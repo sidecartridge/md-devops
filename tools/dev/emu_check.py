@@ -570,6 +570,12 @@ class Run:
         if not self.args.reset:
             return
         boots = self.log.read_text(errors="replace").count("GEMDRIVE HELLO")
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        if (ROOT / tos).read_bytes()[2:4] < b"\x01\x06":
+            # It has no cookie jar and keeps the pointer through a reset: an
+            # odd one a program left crashed the next boot.
+            self.hatari("hatari-debug w $5a0 0 1 $23 $45")
+            time.sleep(0.5)
         self.hatari(f"hatari-shortcut {self.args.reset}reset")
         if (self.record(f"{self.args.reset} reset",
                         self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))

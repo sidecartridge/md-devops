@@ -2,6 +2,8 @@
 
 ; constants
 _p_cookies                              equ $5a0    ; pointer to the system Cookie-Jar
+_sysbase                                equ $4f2    ; pointer to TOS's header, its version at 2
+TOS_WITH_COOKIES                        equ $0106   ; the first TOS that sets _p_cookies
 
 COOKIE_JAR_MEGASTE                      equ $00010010 ; Mega STE computer
 COOKIE_JAR_TT                           equ $00020000 ; TT; the Falcon is $00030000: both a 68030
@@ -96,6 +98,9 @@ cpu_type:
     moveq #0, d7
     tst.w $59e.w                        ; _longframe: 0 on a 68000
     beq.s .cpu_done
+    move.l _sysbase.w, a0
+    cmp.w #TOS_WITH_COOKIES, 2(a0)
+    blo.s .cpu_done
     move.l _p_cookies.w, d7
     beq.s .cpu_done
     move.l d7, a0
