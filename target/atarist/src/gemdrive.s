@@ -108,6 +108,7 @@ PE_LOAD_GO		equ 0
 PE_LOAD			equ 3
 PE_GO			equ 4
 PE_CREATE_BASEPAGE	equ 5
+PE_CREATE_WITH_FLAGS	equ 7	; the same, given the program's flags
 PE_GO_AND_FREE		equ 6
 
 PRG_STRUCT_SIZE		equ 28
@@ -116,6 +117,7 @@ PRG_MAGIC_NUMBER	equ $601A
 ; --- GEMDOS error codes ---
 GEMDOS_EPLFMT		equ -66	; Invalid program load format
 GEMDOS_ENSMEM		equ -39	; Insufficient memory
+PRG_FLAGS		equ 22	; in the header: fastload, TT RAM for the program and its Mallocs
 PRG_ABSFLAG		equ 26	; in the header: non-zero, the program is not relocated
 BASEPAGE_ENV		equ $2C	; p_env, the environment Pexec mode 5 copied
 GEMDOS_EIO_READ		equ -93
@@ -1176,11 +1178,24 @@ gemdrive_trap:
 
 	; Re-enter GEMDOS in PE_CREATE_BASEPAGE mode to ask TOS for a
 	; basepage backed by enough TPA for text/data/bss.
+	; With its flags where TOS takes them (from GEMDOS 0.25, TOS 2.06 and 3.01):
+	; one that asks for TT RAM gets it, and may be too big for the ST RAM.
+	move.w	#PE_CREATE_WITH_FLAGS, a4	; send_sync keeps a4
+	move.w	gemdos_version(pc), d0
+	cmp.w	#$1900, d0
+	bcc.s	.pexec_create
+.pexec_create_plain:
+	move.w	#PE_CREATE_BASEPAGE, a4
+.pexec_create:
 	reentry_gem_lock
 	move.l	GEMDRIVE_PEXEC_ENVSTR, -(sp)
 	move.l	GEMDRIVE_PEXEC_CMDLINE, -(sp)
 	clr.l	-(sp)
-	move.w	#PE_CREATE_BASEPAGE, -(sp)
+	cmp.w	#PE_CREATE_WITH_FLAGS, a4
+	bne.s	.pexec_no_flags
+	move.l	GEMDRIVE_EXEC_HEADER+PRG_FLAGS, (sp)
+.pexec_no_flags:
+	move.w	a4, -(sp)
 	move.w	#GEMDOS_Pexec, -(sp)
 	trap	#1
 	lea	16(sp), sp
@@ -1218,6 +1233,14 @@ gemdrive_trap:
 	cmp.l	4(a4), d0
 	bls.s	.pexec_fits
 .pexec_no_room:
+	; TOS was not told the size: a program that asks for TT RAM got what there is
+	; of it, and may still fit in the ST RAM, where TOS then loads it. p_flags is
+	; 0 the second time.
+	btst	#1, 40+3(a4)			; "load me in TT RAM"
+	beq.s	.pexec_no_memory
+	bsr	.pexec_free_child
+	bra	.pexec_create_plain
+.pexec_no_memory:
 	moveq	#GEMDOS_ENSMEM, d0
 	bra	.pexec_free_exit
 .pexec_fits:

@@ -71,7 +71,8 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
 }
 # Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB
 # and one that starts in ST medium, and a TT, checked on request (--machine
-# st100 / st102 / st512 / st2m / falcon / falcon14 / falconmed / tt), not by "all".
+# st100 / st102 / st512 / st2m / falcon / falcon14 / falconmed / tt /
+# ttram: one with TT RAM), not by "all".
 EXTRA_MACHINES = {
     "st100": ("st", "emu/tos/tos100uk.img"),
     "st102": ("st", "emu/tos/tos102uk.img"),
@@ -81,6 +82,7 @@ EXTRA_MACHINES = {
     "falcon14": ("falcon", "emu/tos/tos404.img"),
     "falconmed": ("falcon", "emu/tos/tos404.img"),
     "tt": ("tt", "emu/tos/tos306uk.img"),
+    "ttram": ("tt", "emu/tos/tos306uk.img"),
 }
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
@@ -92,7 +94,8 @@ FIRST_PORT = 8080
 EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
                     "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
                     "falcon": "falcon", "falcon14": "falcon",
-                    "falconmed": "falcon", "tt": "tt"}
+                    "falconmed": "falcon", "tt": "tt", "ttram": "tt"}
+TTRAM = {"ttram": ["--addr24", "off", "--ttram", "16"]}  # Hatari's, in MB
 
 
 def tos_header(image: Path) -> dict:
@@ -306,6 +309,7 @@ class Run:
             ["--cmd-fifo", str(self.fifo), "--screenshot-dir", str(self.work),
              "--confirm-quit", "false"]
             + (["--memsize", MEMSIZE[self.machine]] if self.machine in MEMSIZE else [])
+            + TTRAM.get(self.machine, [])
             # More Hatari options for a hunt, e.g. "--trace gemdos,cpu_exception".
             + os.environ.get("EMU_CHECK_HATARI_ARGS", "").split(),
             timeout=self.args.timeout)
