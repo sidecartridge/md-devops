@@ -111,13 +111,25 @@ if [ "$quick" -eq 0 ]; then
     emu --machine falcon --run "$S@0" --run "$N@0" --run "$L@0"
   step "Falcon with 14 MB" emu --machine falcon14
   step "Falcon that starts in ST medium" emu --machine falconmed
-  step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0" --run "$G@0" --run "$C@0" --run "$S@0"
+  # TOS 2, 3 and 4 test the memory after the cartridge has started [G]; Hatari
+  # skips that unless asked.
+  step "Falcon under [G], TOS testing the memory" \
+    emu --machine falcon --mode g --memory-test --run "$L@0" --run "$G@0" --run "$C@0" --run "$S@0" --reset warm
+  step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0"
+  step "Falcon under [G], the memory test ended by a key" \
+    emu --machine falcon --mode g --memory-test key --run "$L@0"
+  step "Mega STE under [G], TOS testing the memory" \
+    emu --machine megaste --mode g --memory-test --run "$L@0"
   # [R] with 2: as before the choice was there, and TOS refuses to change the
   # mode (SCRMODE's 50).
   step "Falcon with the 16 KB under the screen" \
     emu --machine falcon --mode g --menu-keys r2. --run "$S@50" --run "$L@0" --run "$G@0"
   step "TT under [U]" emu --machine tt --run "$L@0" --run "$G@0"
-  step "TT under [G]" emu --machine tt --mode g --run "$L@0" --run "$G@0"
+  step "Falcon with the 16 KB under the screen, TOS testing the memory" \
+    emu --machine falcon --mode g --menu-keys r2. --memory-test --run "$L@0"
+  step "TT under [G]" emu --machine tt --mode g --run "$L@0"
+  step "TT under [G], TOS testing the memory" \
+    emu --machine tt --mode g --memory-test --run "$L@0" --run "$G@0"
   step "TT with TT RAM" emu --machine ttram --run "$L@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \

@@ -233,12 +233,15 @@ python3 tools/dev/md_settings.py FLASH --global -o OUT WIFI_MODE=1   # settings 
 
 `emu_check.py` checks GEMDRIVE, the HTTP API (forwarded to `127.0.0.1:8080` and up), an upload, the Runner
 (after the countdown, or from `DEVOPS.ACC` with `--mode g`), programs run through `sidecart.py`
-(`--run PROG[@N]`), `C:\AUTO` (`--auto`), keys on the menu (`--menu-keys n`) and resets, and keeps each run's log, screenshot, debug
+(`--run PROG[@N]`), `C:\AUTO` (`--auto`), keys on the menu (`--menu-keys n`), TOS's memory test after `[G]`
+(`--memory-test`) and resets, and keeps each run's log, screenshot, debug
 channel and card in `tools/dev/logs/emu/`. Like `smoke.py`, it tests the app itself, so it is the
 one other tool here that uses the app's HTTP API. Use it first for logic and the ST side; the
 device stays the sign-off.
 
-Two faults only showed with more than one plain run. A program run again under `[U]` crashed as it
+Three faults only showed with more than one plain run. On a cold start TOS 2, 3 and 4 test the
+memory after the cartridge has run, and TOS 4 erased DevOps's 16 KB on a Falcon: Hatari skips the
+test unless `--mode g --memory-test` is given (`--memory-test key` ends it with a key). A program run again under `[U]` crashed as it
 ended: give `--run PROG` three times. Runner commands sent while a program used files damaged them:
 `--run target/atarist/test/io-stress/dist/IOSTRESS.TOS --during "runner adv meminfo"` repeats that
 sidecart command while the program runs (`--run-timeout SECONDS` when that makes it slow).
@@ -259,7 +262,8 @@ One command and one exit code (the number of steps that failed) for everything t
 device: the CLI's unit tests (`cli/test_sidecart.py`), the firmware's unit tests (`emu/tests`, see
 its README), and the ST test programs in EmuMD: `LOADTEST.TOS` and `GDTEST.TOS` on an ST, an STE and
 a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, both on a Falcon (with
-`SCRMODE.TOS`, which changes the screen mode, also on a VGA monitor) and a TT, the RAM an ST with 512 KB or 2 MB reports, every byte
+`SCRMODE.TOS`, which changes the screen mode, also on a VGA monitor) and a TT, `[G]` with TOS testing
+the memory on a Falcon, a Mega STE and a TT, the RAM an ST with 512 KB or 2 MB reports, every byte
 value on the debug channel (`DBGBYTES.TOS`), and `IOSTRESS.TOS` with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
 first, so it needs Docker (`stcmd`) and EmuMD's Hatari, and leaves `target_firmware.h` with a new
 build time, as every build does. Like `emu_check.py` and `smoke.py` it is this app's own, not one of

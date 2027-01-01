@@ -11,6 +11,9 @@ It times nothing (the emulated Multi-device is infinitely fast) and has no PIO, 
 so the bus, timing, USB CDC, the radio and sign-off stay on the device, with the tools in
 `tools/dev/`.
 
+It also skips what TOS 2, 3 and 4 do on a cold start after the cartridge has run: test the memory.
+`emu_check.py --memory-test` lets them.
+
 ## Set-up
 
 macOS: `brew install cmake sdl2 libpng libslirp pkg-config`. Linux and WSL2: see EmuMD's README.

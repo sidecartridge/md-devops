@@ -24,8 +24,12 @@ reachable from this computer and checks, in order:
              check-in, and no banks on a Falcon and a TT
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
              (PROG@N: with exit N)
+  memory test (with --memory-test, on a machine whose TOS has one) TOS tests
+             the memory after the cartridge has started: all the blocks it
+             should (fewer with "key"), and none of DevOps's 16 KB
   reset      (with --reset warm|cold) the ST is reset and boots into the
-             firmware again
+             firmware again; with --mode g and --run, the first program runs
+             again from the desktop
 
 It saves a screenshot of the ST's screen at the end of each machine's run
 (screen.png) and what programs sent on the debug channel ($FBFC00 + 2 * byte)
@@ -39,12 +43,14 @@ Usage:
   tools/dev/emu_check.py                          ST, STE and Mega STE
   tools/dev/emu_check.py --machine ste --run target/atarist/test/hello-debug/dist/HELLODBG.TOS
   tools/dev/emu_check.py --mode g --reset warm    [G], then a warm reset
+  tools/dev/emu_check.py --machine falcon --mode g --memory-test
   tools/dev/emu_check.py --no-build --keep 30     keep each run up 30 s more
 """
 import argparse
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -86,6 +92,18 @@ EXTRA_MACHINES = {
     "tt": ("tt", "emu/tos/tos306uk.img"),
     "ttram": ("tt", "emu/tos/tos306uk.img"),
 }
+# TOS 2, 3 and 4 test the memory once the cartridge has started, unless the boot
+# delay is over: where the TOS image here looks at the clock for it, where the
+# test starts, and where it writes the 128 KB block at d1. It tests from _membot
+# rounded up to _memtop (TOS 4: the screen) rounded down.
+MEMORY_TEST = {"tos206uk": (0xE0097A, 0xE05B7E, 0xE05F04),
+               "tos306uk": (0xE009A2, 0xE05F70, 0xE062E6),
+               "tos404": (0xE0098E, 0xE0795C, 0xE07CCC)}
+ZONE = 16 * 1024  # what DevOps takes, from _memtop up
+BLOCK = 128 * 1024
+# After its test TOS 3.06 gives the drives the rest of 80 s, many minutes here: the
+# clock is put at their end, as TOS does itself when it stops waiting.
+DRIVES_WAIT = {"tos306uk": 0xE009C8}
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon": "4", "falconmed": "4", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
@@ -313,6 +331,7 @@ class Run:
              "--confirm-quit", "false"]
             + (["--memsize", MEMSIZE[self.machine]] if self.machine in MEMSIZE else [])
             + TTRAM.get(self.machine, [])
+            + self.memory_test_options()
             # More Hatari options for a hunt, e.g. "--trace gemdos,cpu_exception".
             + os.environ.get("EMU_CHECK_HATARI_ARGS", "").split(),
             timeout=self.args.timeout)
@@ -380,8 +399,17 @@ class Run:
                     name = Path(prog).stem.upper() + ".PRG"
                     self.record(f"auto {name}", self.wait_log(
                         f"/devops/AUTO/{name}' (mode=0)", 60))
-                if self.record("accessory", self.wait_log(
-                        "Runner: accessory HELLO", 120)):
+                if self.args.memory_test == "key":
+                    # Any key ends the test.
+                    end = time.time() + 60
+                    while time.time() < end and not self.memory_blocks():
+                        time.sleep(0.02)
+                    self.hatari("hatari-event keypress 0x39")  # space
+                up = self.wait_log("Runner: accessory HELLO",
+                                   300 if self.args.memory_test else 120)
+                if self.args.memory_test:
+                    self.check_memory_test()
+                if self.record("accessory", up):
                     self.check_memory()
                     self.run_programs()
             return self.reset()
@@ -442,6 +470,49 @@ class Run:
                 problems.append(f"{' '.join(words)}: {said[-1] if got else out}")
         self.record("memory", not problems, "; ".join(problems) or said[0])
 
+    def memory_test_options(self):
+        """Hatari skips the test by itself (--fast-boot). On a slow computer the
+        boot delay may be over too, so the clock is put back."""
+        if not self.args.memory_test:
+            return []
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        clock, begin, block = MEMORY_TEST[Path(tos).stem]
+        (self.work / "clock.ini").write_text("w $4ba 0 0 0 0\n")
+        (self.work / "begin.ini").write_text("echo MEMORY-TEST-STARTS\\n\n")
+        (self.work / "block.ini").write_text("e d1\n")
+        start = self.work / "memtest.ini"
+        start.write_text(f"b pc = ${clock:x} :once :quiet :file {self.work}/clock.ini\n"
+                         f"b pc = ${begin:x} :once :quiet :file {self.work}/begin.ini\n"
+                         f"b pc = ${block:x} :trace :quiet :file {self.work}/block.ini\n")
+        if wait := DRIVES_WAIT.get(Path(tos).stem):
+            (self.work / "waited.ini").write_text("w $4ba 0 0 $3e $80\n")
+            with start.open("a") as more:
+                more.write(f"b pc = ${wait:x} :once :quiet :file {self.work}/waited.ini\n")
+        return ["--fast-boot", "off", "--parse", str(start)]
+
+    def memory_blocks(self):
+        return [int(n) for n in re.findall(r"^= .*?#(\d+) \(dec\)",
+                                           self.log.read_text(errors="replace"), re.M)]
+
+    def check_memory_test(self):
+        """The blocks the test wrote, against those it should and DevOps's zone."""
+        log = self.log.read_text(errors="replace")
+        found = re.search(r"path read 0x([0-9A-F]+) from", log)
+        zone = int(found.group(1), 16) if found else 0
+        blocks = [b for b in self.memory_blocks() if b < 1 << 24]  # not TT RAM
+        hit = [b for b in blocks if b < zone + ZONE and b + BLOCK > zone]
+        first, end = BLOCK, zone
+        if self.machine.startswith("falcon"):  # [G] raises _membot there
+            first = -(-(zone + ZONE) // BLOCK) * BLOCK
+            end = int(re.search(r"screen_base=0x([0-9A-F]+)", log).group(1), 16)
+        whole = max(0, end // BLOCK - first // BLOCK)
+        ran = len(blocks) < whole if self.args.memory_test == "key" else len(blocks) == whole
+        self.record("memory test", bool(found) and "MEMORY-TEST-STARTS" in log
+                    and ran and not hit,
+                    f"{len(blocks)} of {whole} blocks" + (f", ${min(blocks):X} to "
+                    f"${max(blocks) + BLOCK - 1:X}" if blocks else "")
+                    + f", DevOps at ${zone:X}" + (": written" if hit else ""))
+
     def check_menu(self):
         """The ST has checked in: the menu follows the start-up message. Looked
         for until a mode starts, whose screen may be full too."""
@@ -466,8 +537,13 @@ class Run:
             return
         boots = self.log.read_text(errors="replace").count("GEMDRIVE HELLO")
         self.hatari(f"hatari-shortcut {self.args.reset}reset")
-        self.record(f"{self.args.reset} reset",
-                    self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
+        if (self.record(f"{self.args.reset} reset",
+                        self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
+                and self.args.mode == "g" and self.programs()):
+            # [G] starts again by itself.
+            if self.record("accessory again", self.wait_log(
+                    "Runner: accessory HELLO", 300, count=2)):
+                self.run_programs(self.programs()[:1], len(self.programs()) + 1)
 
     def check_upload(self):
         """The main loop has to let a client send more after each window: an
@@ -486,11 +562,11 @@ class Run:
         copy.unlink(missing_ok=True)
         self.record("upload", ok, f"{len(data)} bytes, {detail}")
 
-    def run_programs(self):
+    def run_programs(self, programs=None, first=1):
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
         try:
-            for count, (prog, code) in enumerate(self.programs(), start=1):
+            for count, (prog, code) in enumerate(programs or self.programs(), start=first):
                 name = Path(prog).name
                 rc, out = self.cli("runner", "run", name)
                 stop, during = self.start_during()
@@ -581,12 +657,20 @@ def main():
                     "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
+    ap.add_argument("--memory-test", nargs="?", const="full", choices=["full", "key"],
+                    help="with --mode g: let TOS test the memory (TOS 2, 3 and 4), to its "
+                    "end or until a key")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
     ap.add_argument("--keep", type=int, default=0, metavar="SECONDS",
                     help="keep each run up this long after its checks")
     ap.add_argument("--timeout", type=int, default=600,
                     help="stop each Hatari after this long (seconds)")
     args = ap.parse_args()
+    if args.memory_test:
+        known = [m for m, (_, tos) in {**MACHINES, **EXTRA_MACHINES}.items()
+                 if Path(tos).stem in MEMORY_TEST]
+        if args.mode != "g" or args.machine not in known:
+            ap.error("--memory-test goes with --mode g and --machine " + "/".join(known))
 
     if not args.no_build:
         build = subprocess.run(MDFW + ["build"], cwd=ROOT)

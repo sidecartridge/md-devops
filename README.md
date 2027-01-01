@@ -288,10 +288,11 @@ there `[R]` asks which place to use:
 
 | `[R]` | Place | Screen modes | Largest block for a program (4 MB) |
 | --- | --- | --- | --- |
-| `1` (default) | Below the largest screen, 768 × 480 in true colour | All | About 3,200 KB; the memory above the 16 KB is a second block |
-| `2` | Right under the screen, as on an ST | TOS refuses to change the mode; a program with its own screen memory still can | About 3,800 KB |
+| `1` (default) | Below the largest screen, 768 × 480 in true colour | All | About 3,130 KB; the memory above the 16 KB is a second block |
+| `2` | Right under the screen, as on an ST | TOS refuses to change the mode; a program with its own screen memory still can | About 3,710 KB |
 
-Or type an address. The other machines have one place, under the screen.
+Without DevOps the largest block is about 3,860 KB. Or type an address. The other machines have one
+place, under the screen.
 
 ### Stability banners
 

@@ -62,6 +62,8 @@ GD_CALLER_SP		equ 54			; and above that, the caller's stack pointer
 _bootdev		equ $446
 _nflops			equ $4A6
 _longframe		equ $59E
+membot			equ $432
+MCH_FALCON		equ 3			; the high word of a Falcon's _MCH cookie
 
 ; --- GEMDRIVE wire format (kept identical to md-drives-emulator) ---
 APP_GEMDRVEMUL		equ $0400
@@ -139,6 +141,7 @@ BUFFER_READ_SIZE	equ 4096
 SHARED_VARIABLES		equ (SHARED_BLOCK_ADDR + $10)	; $FA2810
 APP_FREE_ADDR			equ (SHARED_BLOCK_ADDR + $300)	; $FA2B00
 
+SHARED_VAR_RELOC_ADDR		equ 10
 SHARED_VAR_DRIVE_NUMBER		equ 12
 SHARED_VAR_DRIVE_LETTER		equ 13
 SHARED_VAR_REENTRY_TRAP		equ 14
@@ -362,6 +365,21 @@ diagnostic_entry:
 	move.l	memtop.w, d3
 	send_sync CMD_GEMDRIVE_VERIFY_MEMTOP, 4
 
+	; TOS 4 may test the memory next, within the boot delay after a cold
+	; reset. It writes from _membot, rounded up to 128 KB, to the 128 KB
+	; block the screen starts in, and erased the zone when that is further
+	; down (TOS 2 and 3 stop at _memtop). With _membot above the zone it
+	; starts there. The first GEMDOS call puts _membot back. This code runs
+	; from the cartridge: what it changes is in the copy.
+	cmp.w	#MCH_FALCON, SHARED_VARIABLES+(SHARED_VARIABLE_HARDWARE_TYPE*4)
+	bne.s	.boot_on
+	move.l	SHARED_VARIABLES+(SHARED_VAR_RELOC_ADDR*4), a0
+	move.l	membot.w, membot_kept-gd_blob(a0)
+	lea	first_call-gd_blob(a0), a1
+	move.l	a1, (VEC_GEMDOS*4).w
+	lea	GD_ZONE_SIZE(a0), a1
+	move.l	a1, membot.w
+.boot_on:
 	movem.l	(sp)+, d0-d7/a0-a3
 	rts
 
@@ -387,6 +405,26 @@ write_seq:
 ; gemdos_version — Sversion, read by install_entry.
 gemdos_version:
 	dc.w	0
+
+; first_call — trap #1 until TOS's memory test is over, on a Falcon under [G]
+; (diagnostic_entry).
+membot_kept:
+	dc.l	0
+first_call:
+	move.l	a0, -(sp)
+	lea	gd_blob+GD_ZONE_SIZE(pc), a0
+	cmp.l	membot.w, a0
+	bne.s	.membot_moved			; someone else's value by now: not ours to undo
+	move.l	membot_kept(pc), membot.w
+.membot_moved:
+	lea	first_call(pc), a0
+	cmp.l	(VEC_GEMDOS*4).w, a0
+	bne.s	.hooked				; another hook calls us: leave it there
+	lea	gemdrive_trap(pc), a0
+	move.l	a0, (VEC_GEMDOS*4).w
+.hooked:
+	move.l	(sp)+, a0
+	bra.s	gemdrive_trap
 
 
 ; ====================================================================
