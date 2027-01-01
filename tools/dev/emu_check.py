@@ -20,6 +20,8 @@ reachable from this computer and checks, in order:
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
              goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
              Runner's accessory, and --run programs go through it)
+  memory     runner meminfo and runner adv meminfo give the RAM of the
+             check-in, and no banks on a Falcon and a TT
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
              (PROG@N: with exit N)
   reset      (with --reset warm|cold) the ST is reset and boots into the
@@ -375,11 +377,13 @@ class Run:
                         f"/devops/AUTO/{name}' (mode=0)", 60))
                 if self.record("accessory", self.wait_log(
                         "Runner: accessory HELLO", 120)):
+                    self.check_memory()
                     self.run_programs()
             return self.reset()
         # With TT RAM on a busy computer it took 109 s.
         if not self.record("runner", self.wait_log("Runner: HELLO", 240)):
             return
+        self.check_memory()
         self.run_programs()
         self.reset()
 
@@ -408,9 +412,30 @@ class Run:
             problems.append(f"ram_kb {got.get('ram_kb')}, expected {RAM_KB[self.machine]}")
         if not got.get("checked_in"):
             problems = ["the ST never checked in"]
+        self.ram_kb = got.get("ram_kb")
         self.record("machine", not problems, "; ".join(problems) or
                     f"{got.get('machine')}, TOS {tos.get('version')} of {tos.get('date')}, "
                     f"country {tos.get('country')}, {'PAL' if tos.get('pal') else 'NTSC'}")
+
+    def check_memory(self):
+        """The Runner's memory report, from its loop and from its interrupt
+        hook, against the check-in: the banks add up to the RAM, and a Falcon
+        and a TT, which have no such banks, have none reported."""
+        banks = EXPECTED_MACHINE[self.machine] not in ("falcon", "tt")
+        problems, said = [], []
+        for words in (["runner", "meminfo"], ["runner", "adv", "meminfo"]):
+            rc, out = self.cli("--json", *words)
+            try:
+                got = json.loads(out)
+            except ValueError:
+                got = {}
+            total = got.get("bank0_kb", -1) + got.get("bank1_kb", 0)
+            said.append(f"phystop {got.get('phystop', 0) >> 10} KB, banks {total} KB")
+            if (rc != 0 or got.get("phystop", 0) >> 10 != self.ram_kb
+                    or got.get("decoded") is not banks
+                    or total != (self.ram_kb if banks else 0)):
+                problems.append(f"{' '.join(words)}: {said[-1] if got else out}")
+        self.record("memory", not problems, "; ".join(problems) or said[0])
 
     def check_menu(self):
         """The ST has checked in: the menu follows the start-up message. Looked
