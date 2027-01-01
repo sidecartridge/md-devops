@@ -69,6 +69,7 @@ static void cmdGemdriveMemtop(const char *arg);
 static void cmdAdvHookVector(const char *arg);
 static void cmdRunner(const char *arg);
 static void cmdGemdriveRunner(const char *arg);
+static void cmdMenu(const char *arg);
 static void clearLaunchBlock(void);
 
 // Command table. Every key here corresponds to a label on the on-screen
@@ -85,6 +86,8 @@ static const Command commands[] = {
     {"v", cmdAdvHookVector},
     {"u", cmdRunner},
     {"n", cmdGemdriveRunner},
+    {"m", cmdMenu},  // ESC: term.c sends it
+    {" ", cmdMenu},  // "Press SPACE to continue"
 };
 
 // Number of commands in the table
@@ -1452,6 +1455,13 @@ static void refreshRelocLine(void) {
   display_refresh();
 }
 
+// The title of a question: while it is up, the menu's rows are not drawn again
+// (the ST reset or the network up drew them over it). menu() ends it.
+static void showQuestionTitle(void) {
+  menuScreenActive = false;
+  showTitle();
+}
+
 // Builds the menu — single GEMDRIVE block + bottom navigation strip.
 // Layout follows the source's menu(): vt52Cursor positions, the F[o]lder/
 // [D]rive labels, and the bottom "[G]EMDRIVE / [X] Return to Booster" line.
@@ -1763,6 +1773,14 @@ void cmdBooster(const char *arg) {
   keepActive = false;
 }
 
+// Draws the menu again, after a refused answer or ESC.
+void cmdMenu(const char *arg) {
+  (void)arg;
+  haltCountdown = true;
+  navStateClose();
+  menu();
+}
+
 // Folder picker — directly ported from md-drives-emulator's
 // cmdGemdriveFolder. First press of [O] paints the SD card directory at
 // the currently configured folder; subsequent keystrokes (arrows / RETURN
@@ -1815,7 +1833,7 @@ void cmdGemdriveFolder(const char *arg) {
   switch (status) {
     case NAV_DIR_FIRST_TIME_OK:
     case NAV_DIR_NEXT_TIME_OK: {
-      showTitle();
+      showQuestionTitle();
       term_printString("\nFolder in the micro SD card: ");
       term_printString(navState->folderPath);
       drawPage(NAV_LINES_PER_PAGE_OFFSET);
@@ -1847,7 +1865,7 @@ void cmdGemdriveFolder(const char *arg) {
 void cmdGemdriveDrive(const char *arg) {
   haltCountdown = true;
   if (term_getCommandLevel() == TERM_COMMAND_LEVEL_SINGLE_KEY) {
-    showTitle();
+    showQuestionTitle();
     term_printString("\n\n");
     term_printString("Enter the drive (C to Z):\n\n> ");
     term_setCommandLevel(TERM_COMMAND_LEVEL_DATA_INPUT);
@@ -1906,7 +1924,7 @@ static const char *parseStAddress(const char *input, uint32_t span,
 void cmdGemdriveRelocAddr(const char *arg) {
   haltCountdown = true;
   if (term_getCommandLevel() == TERM_COMMAND_LEVEL_SINGLE_KEY) {
-    showTitle();
+    showQuestionTitle();
     term_printString("\n\n");
     if (gemdrive_isFalcon()) {
       term_printString(
@@ -1957,7 +1975,7 @@ void cmdGemdriveRelocAddr(const char *arg) {
 void cmdGemdriveMemtop(const char *arg) {
   haltCountdown = true;
   if (term_getCommandLevel() == TERM_COMMAND_LEVEL_SINGLE_KEY) {
-    showTitle();
+    showQuestionTitle();
     term_printString("\n\n");
     term_printString("Enter the _memtop value (hex 0x...):\n");
     term_printString("Use 0 or empty to follow the reloc address.\n\n> ");

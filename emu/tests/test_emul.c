@@ -257,6 +257,11 @@ static void test_place(void) {
   CHECK_STR(menu_says(), "0x078000");
   CHECK_INT(place("1"), 0x00347000u);
   CHECK_STR(menu_says(), "1 (all screen modes)");
+  /* While it asks, the menu's rows stay off the screen. */
+  CHECK(menuScreenActive);
+  term_setCommandLevel(TERM_COMMAND_LEVEL_SINGLE_KEY);
+  cmdGemdriveRelocAddr(NULL);
+  CHECK(!menuScreenActive);
   CHECK_INT(place("2"), 0x003DCB00u);
   /* Back in an ST or a TT, the choice made on the Falcon says nothing. */
   hello(0x003DA700u, 0x00400000u, 0x00020000u);
@@ -299,6 +304,72 @@ static void test_menu_at_check_in(void) {
   CHECK(memcmp(after, fresh, CHANDLER_FRAMEBUFFER_SIZE) == 0);
 }
 
+/* A key as the ST sends it; ESC goes as "start terminal". */
+static void key(char chr) {
+  uint16_t words[4] = {0, 0, (uint16_t)chr, 0};
+  TransmissionProtocol protocol;
+  memset(&protocol, 0, sizeof(protocol));
+  protocol.command_id = chr == 27 ? APP_TERMINAL_START : APP_TERMINAL_KEYSTROKE;
+  protocol.payload_size = chr == 27 ? 4 : 8;
+  memcpy(protocol.payload, words, sizeof(words));
+  term_command_cb(&protocol, (uint16_t *)protocol.payload);
+  term_loop();
+}
+
+/* SPACE after a refused answer, and ESC, bring the menu back. */
+static void test_back_to_menu(void) {
+  static FATFS fs;
+  CHECK_INT(f_mount(&fs, "", 1), FR_OK); /* the folder picker reads the card */
+  settings_put_string(aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_FOLDER, "/");
+  term_setCommands(commands, numCommands);
+  menu();
+  key('r');
+  CHECK(!menuScreenActive);
+  key('5');
+  key('\r');
+  CHECK(!menuScreenActive);
+  key(' ');
+  CHECK(menuScreenActive);
+
+  key('o');
+  CHECK(!menuScreenActive);
+  CHECK(navState != NULL);
+  key(27);
+  CHECK(menuScreenActive);
+  CHECK(navState == NULL);
+}
+
+static bool rows_empty(const uint8_t *shown, int first, int last) {
+  const int row = CHANDLER_FRAMEBUFFER_SIZE / TERM_SCREEN_SIZE_Y;
+  for (int i = first * row; i < last * row; i++) {
+    if (shown[i] != shown[first * row]) return false;
+  }
+  return true;
+}
+
+/* The ST reset during a question: its check-in draws nothing over it. A Falcon
+ * is asked about its two places, and an ST is not. */
+static void test_question_at_check_in(void) {
+  static uint8_t asked[2][CHANDLER_FRAMEBUFFER_SIZE];
+  static uint8_t after[CHANDLER_FRAMEBUFFER_SIZE];
+  for (const char *k = "odtr"; *k != 0; k++) {
+    for (uint32_t falcon = 0; falcon < 2; falcon++) {
+      hello(0x003E0B00u, 0x00400000u, falcon * 0x00030000u);
+      term_clearScreen();
+      menu();
+      key(*k);
+      look(asked[falcon]);
+      hello(0x002E0B00u, 0x00300000u, falcon * 0x00030000u);
+      look(after);
+      CHECK(memcmp(after, asked[falcon], CHANDLER_FRAMEBUFFER_SIZE) == 0);
+      key(27);
+      CHECK(menuScreenActive);
+    }
+    CHECK((memcmp(asked[0], asked[1], CHANDLER_FRAMEBUFFER_SIZE) != 0) == (*k == 'r'));
+    if (*k == 'r') CHECK(rows_empty(asked[0], 10, 14) && !rows_empty(asked[1], 10, 14));
+  }
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   test_address();
@@ -313,5 +384,7 @@ int main(int argc, char **argv) {
   display_termClear();
   test_place();
   test_menu_at_check_in();
+  test_back_to_menu();
+  test_question_at_check_in();
   return UNIT_RESULT();
 }
