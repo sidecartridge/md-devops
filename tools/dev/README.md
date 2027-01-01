@@ -208,7 +208,7 @@ LOADTEST, HELLODBG and CONTERM three rounds with the transfer and locked checks,
 `runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), the Runner soak, on a
 Mega STE the cache check, then reset-then-run. On a Falcon and a TT the programs run again after
 `NOFLAG.TOS`, and on a Falcon `SCRMODE.TOS` goes through the screen modes, at the end also with
-`[R]` at 2, which it puts back to 1. After a flash and between the modes it resets the ST itself:
+`[R]` at 2, which it then sets to 1, whatever it was. After a flash and between the modes it resets the ST itself:
 the RP restarts first, and `swd.py sentinel` then puts a reset where the ST, still in the Runner or
 the menu, looks for commands. Only an ST that does not report in within 90 s, as one that hangs, is
 asked for with "RESET THE ST NOW". It does not wait for a

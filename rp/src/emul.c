@@ -754,6 +754,20 @@ static void drawHaltedInfoLine(void) {
           : "Countdown stopped. Press [G], [U] or [X] to continue.");
 }
 
+// When haltCountdown flips false → true repaint the bottom strip
+// once with the "Countdown stopped" message — otherwise the strip
+// would freeze on whatever counter value it last drew, since
+// showCounter is only called while the countdown runs. A question on
+// the screen keeps its last row: the menu draws the line on its return.
+static void showCountdownHalted(void) {
+  static bool lastHaltState = false;
+  if (haltCountdown && !lastHaltState && menuScreenActive) {
+    drawHaltedInfoLine();
+    display_refresh();
+  }
+  lastHaltState = haltCountdown;
+}
+
 // Save the app settings and report a failure on the menu. The countdown stops
 // so the message stays on screen; the caller's own redraw happens first, so
 // the line survives it.
@@ -2519,16 +2533,7 @@ void emul_start() {
       haltCountdown = true;
     }
 
-    // When haltCountdown flips false → true repaint the bottom strip
-    // once with the "Countdown stopped" message — otherwise the strip
-    // would freeze on whatever counter value it last drew, since
-    // showCounter is only called inside the decrement branch below.
-    static bool lastHaltState = false;
-    if (haltCountdown && !lastHaltState) {
-      drawHaltedInfoLine();
-      display_refresh();
-    }
-    lastHaltState = haltCountdown;
+    showCountdownHalted();
 
     if (!haltCountdown && menuScreenActive) {
       absolute_time_t now = get_absolute_time();

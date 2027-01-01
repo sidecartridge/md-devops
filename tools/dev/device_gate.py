@@ -66,8 +66,11 @@ SELF_RESET_S = 90  # an ST of 4 MB, and a Falcon that waits for its drives
 
 
 def swd(*argv: str) -> tuple[int, str]:
-    out = subprocess.run([sys.executable, str(DEV / "swd.py"), *argv],
-                         capture_output=True, text=True, timeout=120)
+    try:
+        out = subprocess.run([sys.executable, str(DEV / "swd.py"), *argv],
+                             capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return 1, "no answer in 120 s"
     return out.returncode, (out.stdout + out.stderr).strip()
 
 
@@ -209,7 +212,7 @@ class Gate:
 
     def second_place(self, modes):
         """A Falcon with DevOps right under the screen: TOS refuses every change
-        of mode but the one to the size it has, and GEMDRIVE works on."""
+        of mode, and GEMDRIVE works on."""
         for mode in modes:
             self.say(f"[{mode.upper()}], DevOps right under the screen")
             try:
@@ -222,7 +225,11 @@ class Gate:
                            str(PROGS["gdtest"]))
             finally:
                 # It is a setting, and stays after a restart.
-                back = self.to_menu() and self.place("1")
+                try:
+                    back = self.to_menu() and self.place("1")
+                except OSError as err:
+                    print(f"[R] may still be 2: {err}")
+                    back = False
                 self.runs.append({"mode": mode, "name": "[R] back to 1",
                                   "exit": 0 if back else 1, "report": None})
 

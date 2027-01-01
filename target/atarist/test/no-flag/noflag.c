@@ -12,7 +12,7 @@
  * harder half, which may stop the machine. It then writes CACHEON.TMP in 16
  * pieces, every second one after debug bytes whose addresses a later send
  * uses again: answered from the cache, the send is lost and goes out again
- * after its timeout. Exit code also 5, a write failed, and 6, most of the
+ * after its timeout. Exit code also 5, a write failed, and 6, half of the
  * writes after debug bytes were slow.
  */
 #include <mint/osbind.h>

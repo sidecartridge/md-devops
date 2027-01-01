@@ -339,6 +339,26 @@ static void test_back_to_menu(void) {
   CHECK(navState == NULL);
 }
 
+/* A key stops the countdown: the menu says so, and a question that the key
+ * opened keeps its last row. */
+static void test_countdown_halted(void) {
+  static uint8_t before[CHANDLER_FRAMEBUFFER_SIZE];
+  static uint8_t after[CHANDLER_FRAMEBUFFER_SIZE];
+  for (int question = 0; question < 2; question++) {
+    haltCountdown = false;
+    showCountdownHalted();
+    draw_menu(before);
+    if (question) key('r');
+    look(before);
+    haltCountdown = true;
+    showCountdownHalted();
+    look(after);
+    CHECK((memcmp(before, after, CHANDLER_FRAMEBUFFER_SIZE) == 0) == question);
+    if (question) key(27);
+  }
+  CHECK(menuScreenActive);
+}
+
 static bool rows_empty(const uint8_t *shown, int first, int last) {
   const int row = CHANDLER_FRAMEBUFFER_SIZE / TERM_SCREEN_SIZE_Y;
   for (int i = first * row; i < last * row; i++) {
@@ -385,6 +405,7 @@ int main(int argc, char **argv) {
   test_place();
   test_menu_at_check_in();
   test_back_to_menu();
+  test_countdown_halted();
   test_question_at_check_in();
   return UNIT_RESULT();
 }

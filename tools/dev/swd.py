@@ -605,8 +605,15 @@ def cmd_sentinel(args: argparse.Namespace) -> int:
                 f"mww 0x{address:08x} 0")
     finally:
         # Left there, a reset would repeat at every boot.
-        if read_word(address) == word:
-            openocd(f"mww 0x{address:08x} 0")
+        for _ in range(3):
+            try:
+                if read_word(address) == word:
+                    openocd(f"mww 0x{address:08x} 0")
+                break
+            except SwdError:
+                time.sleep(1)
+        else:
+            print("the command may still be there: restart the RP", file=sys.stderr)
     print(f"sentinel 0x{value:x} held {args.hold_ms} ms")
     return 0
 
