@@ -1,7 +1,9 @@
 /* The menu's check of an address typed by the user, and what the firmware
  * remembers of the Runner: the memory snapshot and whether it is restarting.
- * UNITS: rp/src/emul.c
+ * And where the 16 KB go, on a Falcon and on the others.
+ * UNITS: rp/src/gemdrive.c rp/src/emul.c
  */
+#include "gemdrive.c"
 #include "emul.c"
 
 #include "unit.h"
@@ -200,11 +202,116 @@ static void test_restarting(void) {
   CHECK(!emul_isRunnerRestarting());
 }
 
+/* What the ST is told, for each answer to [R]. */
+static uint32_t told(unsigned variable) {
+  const uint16_t *slot = (const uint16_t *)(sharedBaseAddress() +
+                                            CHANDLER_SHARED_VARIABLES_OFFSET + variable * 4);
+  return ((uint32_t)slot[0] << 16) | slot[1];
+}
+
+static uint32_t place(const char *answer) {
+  term_setCommandLevel(TERM_COMMAND_LEVEL_DATA_INPUT);
+  cmdGemdriveRelocAddr(answer);
+  /* TOS's free memory ends where the 16 KB start. */
+  CHECK_INT(told(GEMDRIVE_SVAR_MEMTOP), told(GEMDRIVE_SVAR_RELOC_ADDR));
+  return told(GEMDRIVE_SVAR_RELOC_ADDR);
+}
+
+static const char *menu_says(void) {
+  static char value[24];
+  relocText(value, sizeof(value));
+  return value;
+}
+
+static void hello(uint32_t screen, uint32_t phystop, uint32_t machine) {
+  uint16_t words[8] = {(uint16_t)screen, (uint16_t)(screen >> 16), (uint16_t)phystop,
+                       (uint16_t)(phystop >> 16), 0, 0, (uint16_t)machine,
+                       (uint16_t)(machine >> 16)};
+  TransmissionProtocol protocol;
+  memset(&protocol, 0, sizeof(protocol));
+  protocol.command_id = GEMDRIVE_CMD_HELLO;
+  gemdrive_command_cb(&protocol, words);
+}
+
+static void test_place(void) {
+  CHECK_STR(menu_says(), "auto (screen-16KB)"); /* no ST has checked in */
+  /* An ST: under the screen, and 1 and 2 are bad addresses there. */
+  hello(0x003F8000u, 0x00400000u, 0);
+  CHECK_INT(place(""), 0x003F4000u);
+  CHECK_INT(place("0x78000"), 0x00078000u);
+  CHECK_INT(place("2"), 0x00078000u);
+  CHECK_INT(place("0"), 0x003F4000u);
+
+  /* A Falcon with 4 MB: room for 768 x 480 in true colour above the 16 KB. */
+  hello(0x003E0B00u, 0x00400000u, 0x00030000u);
+  CHECK_INT(place(""), 0x00347000u);
+  CHECK(0x00347000u + 0x4000u + 768 * 480 * 2 + 256 <= 0x00400000u);
+  CHECK_INT(place("2"), 0x003DCB00u);
+  CHECK_STR(menu_says(), "2 (one screen mode)");
+  CHECK_INT(place("hello"), 0x003DCB00u); /* refused: as it was */
+  CHECK(settingIsTrue(ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN));
+  /* Saved: there at the next start. */
+  CHECK_INT(aconfig_init(CURRENT_APP_UUID_KEY), ACONFIG_SUCCESS);
+  CHECK_STR(menu_says(), "2 (one screen mode)");
+  CHECK_INT(place("0x78000"), 0x00078000u);
+  CHECK_STR(menu_says(), "0x078000");
+  CHECK_INT(place("1"), 0x00347000u);
+  CHECK_STR(menu_says(), "1 (all screen modes)");
+  CHECK_INT(place("2"), 0x003DCB00u);
+  /* Back in an ST or a TT, the choice made on the Falcon says nothing. */
+  hello(0x003DA700u, 0x00400000u, 0x00020000u);
+  CHECK_INT(place(""), 0x003D6700u);
+  CHECK_STR(menu_says(), "auto (screen-16KB)");
+  hello(0x003E0B00u, 0x00400000u, 0x00030000u);
+  CHECK_INT(place("0"), 0x00347000u);
+  /* A program left _phystop under 1 MB: no room below the largest screen. */
+  hello(0x00078000u, 0x00080000u, 0x00030000u);
+  CHECK_INT(place(""), 0x00074000u);
+  hello(0x000D8000u, 0x000FFFFEu, 0x00030000u);
+  CHECK_INT(place(""), 0x000D4000u);
+}
+
+/* What the ST shows. */
+static void look(uint8_t *shown) {
+  display_refresh();
+  memcpy(shown, (const void *)(sharedBaseAddress() + CHANDLER_FRAMEBUFFER_OFFSET),
+         CHANDLER_FRAMEBUFFER_SIZE);
+}
+
+static void draw_menu(uint8_t *shown) {
+  term_clearScreen();
+  menu();
+  look(shown);
+}
+
+/* The menu is up before the Falcon checks in: its [R] line, and the rest, are
+ * then as in a menu drawn afterwards. */
+static void test_menu_at_check_in(void) {
+  static uint8_t before[CHANDLER_FRAMEBUFFER_SIZE];
+  static uint8_t after[CHANDLER_FRAMEBUFFER_SIZE];
+  static uint8_t fresh[CHANDLER_FRAMEBUFFER_SIZE];
+  hello(0x003E0B00u, 0x00400000u, 0); /* the same numbers, not a Falcon */
+  draw_menu(before);
+  hello(0x003E0B00u, 0x00400000u, 0x00030000u);
+  look(after);
+  draw_menu(fresh);
+  CHECK(memcmp(before, fresh, CHANDLER_FRAMEBUFFER_SIZE) != 0);
+  CHECK(memcmp(after, fresh, CHANDLER_FRAMEBUFFER_SIZE) == 0);
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   test_address();
   test_meminfo();
   test_adv_keeps_command();
   test_restarting();
+  /* The app's settings: sector 0, blank, so the defaults. */
+  memset(_global_lookup_flash_start, 0, ACONFIG_LOOKUP_ENTRY_SIZE);
+  memcpy(_global_lookup_flash_start, CURRENT_APP_UUID_KEY, UUID_SIZE);
+  CHECK_INT(aconfig_init(CURRENT_APP_UUID_KEY), ACONFIG_INIT_ERROR);
+  display_termStart(DISPLAY_TILES_WIDTH, DISPLAY_TILES_HEIGHT); /* the menu is drawn again */
+  display_termClear();
+  test_place();
+  test_menu_at_check_in();
   return UNIT_RESULT();
 }

@@ -26,13 +26,19 @@
 // GEMDRIVE-specific (any future app feature that wants to reserve
 // resident RAM will share it). Both default to "0" meaning auto: at
 // boot the RP computes screen_base - 16 KB (using the screen_base the
-// m68k publishes via CMD_GEMDRIVE_HELLO). Non-zero overrides the auto
+// m68k publishes via CMD_GEMDRIVE_HELLO), or on a Falcon the place below its
+// largest screen (GEMDRIVE_UNDER_SCREEN). Non-zero overrides the auto
 // value. Must be even (longword-aligned).
 #define ACONFIG_PARAM_GEMDRIVE_ENABLED "GEMDRIVE_ENABLED"
 #define ACONFIG_PARAM_GEMDRIVE_FOLDER "GEMDRIVE_FOLDER"
 #define ACONFIG_PARAM_GEMDRIVE_DRIVE "GEMDRIVE_DRIVE"
 #define ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR "GEMDRIVE_RELOC_ADDR"
 #define ACONFIG_PARAM_DEVOPS_MEMTOP "DEVOPS_MEMTOP"
+
+// On a Falcon only, with GEMDRIVE_RELOC_ADDR 0: "true" puts the 16 KB right
+// under the screen, as on an ST; "false" below the largest screen, so that TOS
+// can change the screen mode. Chosen with [R] in the menu.
+#define ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN "GEMDRIVE_UNDER_SCREEN"
 
 // GEMDRIVE Runner: with "true", [G] also keeps the Runner's interrupt hook
 // resident and installs DEVOPS.ACC, so the Runner's commands are served from

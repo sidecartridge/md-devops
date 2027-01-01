@@ -1,0 +1,94 @@
+/*
+ * SCRMODE.TOS: a Falcon's TOS gives each screen mode a screen of its own size
+ * and needs the memory under the present one for it. With DevOps's 16 KB right
+ * there it refused every change; with v1.2.1 a larger screen erased them.
+ *
+ * It asks TOS for modes of every size, up to the largest the monitor has, and
+ * after each one writes a file and reads it back, through GEMDRIVE. The mode
+ * at the start is put back. Exit code: the modes that failed; 99 when the
+ * machine is not a Falcon.
+ */
+#include <mint/osbind.h>
+
+#define FALCON_MODE 3 /* Setscreen's rez, for a mode as its fourth argument */
+#define SET_SCREEN(mode) trap_14_wllww(5, 0L, 0L, FALCON_MODE, (short)(mode))
+#define VSETMODE(mode) (short)trap_14_ww(88, (short)(mode))
+#define MONITOR() (short)trap_14_w(89)
+#define VGA 2
+#define PAL 0x20
+
+static void out(const char *s) {
+  for (; *s; s++) {
+    (void)*(volatile char *)(0xFBFC00UL + 2 * (unsigned char)*s);
+    if (*s == '\n') (void)Cconout('\r');
+    (void)Cconout(*s);
+  }
+}
+
+static void hex(const char *name, unsigned long v) {
+  char b[10];
+  int i;
+  for (i = 8; i > 0; i--, v >>= 4) b[i] = "0123456789ABCDEF"[v & 15];
+  b[0] = '$';
+  b[9] = 0;
+  out(name);
+  out(b);
+}
+
+static long machine(void) {
+  long *jar = *(long **)0x5A0;
+  for (; jar && jar[0]; jar += 2)
+    if (jar[0] == 0x5F4D4348L) return jar[1]; /* _MCH */
+  return 0;
+}
+
+static int file_ok(void) {
+  static char wrote[512], read[512];
+  long f;
+  int i;
+  for (i = 0; i < 512; i++) {
+    wrote[i] = (char)(i * 7);
+    read[i] = 0;
+  }
+  if ((f = Fcreate("SCRMODE.TMP", 0)) < 0) return 0;
+  Fwrite((short)f, 512, wrote);
+  Fclose((short)f);
+  if ((f = Fopen("SCRMODE.TMP", 0)) < 0) return 0;
+  Fread((short)f, 512, read);
+  Fclose((short)f);
+  Fdelete("SCRMODE.TMP");
+  for (i = 0; i < 512; i++)
+    if (read[i] != wrote[i]) return 0;
+  return 1;
+}
+
+int main(void) {
+  /* From 320 x 200 in 16 colours to 768 x 480 in true colour (737,280 bytes); on
+   * a VGA monitor, to 640 x 480 in 256 colours. */
+  static const short rgb[] = {0x22, 0x2A, 0x12A, 0x12B, 0x12C, 0x16C};
+  static const short vga[] = {0x13, 0x19, 0x1A, 0x1B, 0x14, 0x114};
+  const short *modes = MONITOR() == VGA ? vga : rgb;
+  short start;
+  int i, failures = 0;
+  if ((Supexec(machine) >> 16) != 3) {
+    out("SCRMODE: not a Falcon\n");
+    return 99;
+  }
+  start = VSETMODE(-1);
+  for (i = 0; i < 6; i++) {
+    int set, file;
+    SET_SCREEN(modes[i]);
+    Vsync();
+    set = ((VSETMODE(-1) ^ modes[i]) & ~PAL) == 0; /* a 60 Hz one clears it */
+    file = file_ok();
+    if (!set || !file) failures++;
+    hex(set && file ? "PASS mode " : "FAIL mode ", (unsigned short)modes[i]);
+    hex(set ? " screen at " : " refused, screen at ", (unsigned long)Physbase());
+    out(file ? "\n" : " and GEMDRIVE fails\n");
+  }
+  SET_SCREEN(start);
+  Vsync();
+  hex("SCRMODE: failed ", failures);
+  out("\n");
+  return failures;
+}

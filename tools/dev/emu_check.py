@@ -71,7 +71,7 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB
+# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 4 and 14 MB
 # and one that starts in ST medium, and a TT, checked on request (--machine
 # st100 / st102 / st512 / st2m / falcon / falcon14 / falconmed / tt), not by "all".
 EXTRA_MACHINES = {
@@ -85,9 +85,9 @@ EXTRA_MACHINES = {
     "tt": ("tt", "emu/tos/tos306uk.img"),
 }
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
-MEMSIZE = {"st512": "0", "st2m": "2", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
+MEMSIZE = {"st512": "0", "st2m": "2", "falcon": "4", "falconmed": "4", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
-RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 1024, "falconmed": 1024, "falcon14": 14336}
+RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 4096, "falconmed": 4096, "falcon14": 14336}
 FIRST_PORT = 8080
 # The family GET /api/v1/system/machine should name for each (Hatari sets
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
@@ -170,6 +170,7 @@ def menu_ink(png: Path) -> tuple:
 SCANCODES = dict(zip("qwertyuiop", range(0x10, 0x1A)))
 SCANCODES.update(zip("asdfghjkl", range(0x1E, 0x27)))
 SCANCODES.update(zip("zxcvbnm", range(0x2C, 0x33)))
+SCANCODES.update({"1": 0x02, "2": 0x03, ".": 0x1C})  # . for Return
 
 
 class Run:
@@ -573,7 +574,7 @@ def main():
                     "(repeatable)")
     ap.add_argument("--menu-keys", metavar="LETTERS",
                     help="with --mode g, keys to press on the menu before [G] "
-                    "(n: the GEMDRIVE Runner off)")
+                    "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")

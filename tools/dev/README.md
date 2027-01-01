@@ -251,7 +251,8 @@ tools/dev/check.sh --quick    # the unit tests only, about a minute
 One command and one exit code (the number of steps that failed) for everything that needs no
 device: the CLI's unit tests (`cli/test_sidecart.py`), the firmware's unit tests (`emu/tests`, see
 its README), and the ST test programs in EmuMD: `LOADTEST.TOS` and `GDTEST.TOS` on an ST, an STE and
-a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, the RAM an ST with 512 KB or 2 MB reports, every byte
+a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, both on a Falcon (with
+`SCRMODE.TOS`, which changes the screen mode) and a TT, the RAM an ST with 512 KB or 2 MB reports, every byte
 value on the debug channel (`DBGBYTES.TOS`), and `IOSTRESS.TOS` with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
 first, so it needs Docker (`stcmd`) and EmuMD's Hatari, and leaves `target_firmware.h` with a new
 build time, as every build does. Like `emu_check.py` and `smoke.py` it is this app's own, not one of

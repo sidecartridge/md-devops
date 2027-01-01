@@ -54,7 +54,7 @@ TRANSTABLE		equ APP_BUFFERS_ADDR				; high-res translation table
 ; On mode-commit (rom_function, runner_function or tsr_function reached from the
 ; setup-menu polling), gemdrive_install copies GEMDRIVE_BLOB_SIZE
 ; bytes from GEMDRIVE_BLOB into a configurable RAM address (default
-; screen_base - 16 KB) so the resident GEMDRIVE code can survive
+; screen_base - 16 KB; a Falcon has its own) so the resident GEMDRIVE code can survive
 ; past cartridge teardown and be reached after _memtop has been
 ; lowered to protect the region. RUNNER_BLOB self-relocates at
 ; runner_entry into the same protected 16 KB region, just above
@@ -536,7 +536,7 @@ tsr_function_rom:
 ; Reads screen_base via XBIOS Logbase, sends CMD_GEMDRIVE_HELLO, and
 ; lets the RP-side gemdrive_command_cb apply aconfig overrides
 ; (GEMDRIVE_RELOC_ADDR / GEMDRIVE_MEMTOP) or fall back to the default
-; screen_base - 16 KB. By the time send_sync's random-token ack
+; place. By the time send_sync's random-token ack
 ; returns, the effective reloc + memtop have been written into shared
 ; variable slots SHARED_VAR_GEMDRIVE_RELOC_ADDR and
 ; SHARED_VAR_GEMDRIVE_MEMTOP. The setup-menu rendering reads those

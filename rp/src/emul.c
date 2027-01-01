@@ -112,6 +112,7 @@ static bool menuScreenActive = false;
 // these rows so the layout below stays fixed even before the m68k HELLO
 // has landed; refreshPhystopLine() / refreshScreenmemLine() overdraw
 // once HELLO arrives.
+#define MENU_RELOC_ROW     5
 #define MENU_PHYSTOP_ROW   8
 #define MENU_SCREENMEM_ROW 9
 
@@ -121,6 +122,7 @@ static bool menuScreenActive = false;
 // menu's "(waiting...)" placeholders update immediately.
 static void refreshPhystopLine(void);
 static void refreshScreenmemLine(void);
+static void refreshRelocLine(void);
 static int g_menuLastUsbCdcAttached = -1;
 
 // Runner state owned RP-side (the m68k can't write to the cartridge
@@ -580,6 +582,7 @@ void emul_onGemdriveHello(void) {
   // each refresh helper gates on menuScreenActive internally.
   refreshPhystopLine();
   refreshScreenmemLine();
+  refreshRelocLine();
   clearLaunchBlock();
 
   if (!runnerActive) return;
@@ -1409,6 +1412,46 @@ static enum navStatus navigate_directory(
   return status;
 }
 
+static bool settingIsTrue(const char *name) {
+  SettingsConfigEntry *entry =
+      settings_find_entry(aconfig_getContext(), name);
+  return entry != NULL && strcmp(entry->value, "true") == 0;
+}
+
+// Where the 16 KB go: an address typed with [R], or 0 for the usual place,
+// which on a Falcon is one of two (cmdGemdriveRelocAddr).
+static void relocText(char *value, size_t size) {
+  SettingsConfigEntry *entry = settings_find_entry(
+      aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR);
+  int addr = (entry != NULL) ? atoi(entry->value) : 0;
+  if (addr != 0) {
+    snprintf(value, size, "0x%06X", (unsigned)addr);
+  } else if (!gemdrive_isFalcon()) {
+    snprintf(value, size, "auto (screen-16KB)");
+  } else if (settingIsTrue(ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN)) {
+    snprintf(value, size, "2 (one screen mode)");
+  } else {
+    snprintf(value, size, "1 (all screen modes)");
+  }
+}
+
+static void printRelocLine(void) {
+  char value[24];
+  relocText(value, sizeof(value));
+  char line[TERM_SCREEN_SIZE_X + 1];
+  snprintf(line, sizeof(line), "  [R]eloc addr: %-20s", value);
+  term_printString(line);
+}
+
+// The menu may be up before the ST has said it is a Falcon.
+static void refreshRelocLine(void) {
+  if (!menuScreenActive || !gemdrive_isFalcon()) return;
+  vt52Cursor(MENU_RELOC_ROW, 0);
+  printRelocLine();
+  vt52Cursor(TERM_SCREEN_SIZE_Y - 1, 18);
+  display_refresh();
+}
+
 // Builds the menu — single GEMDRIVE block + bottom navigation strip.
 // Layout follows the source's menu(): vt52Cursor positions, the F[o]lder/
 // [D]rive labels, and the bottom "[G]EMDRIVE / [X] Return to Booster" line.
@@ -1456,19 +1499,8 @@ static void menu(void) {
   term_printString(driveValue);
   term_printString(":");
 
-  // Reloc / memtop overrides — 0 means "auto" (default = screen_base - 16 KB).
-  SettingsConfigEntry *relocEntry = settings_find_entry(
-      aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR);
-  int relocAddr = (relocEntry != NULL) ? atoi(relocEntry->value) : 0;
-  char relocLine[48];
-  if (relocAddr == 0) {
-    snprintf(relocLine, sizeof(relocLine),
-             "\n  [R]eloc addr: auto (screen-16KB)");
-  } else {
-    snprintf(relocLine, sizeof(relocLine), "\n  [R]eloc addr: 0x%06X",
-             (unsigned)relocAddr);
-  }
-  term_printString(relocLine);
+  term_printString("\n");
+  printRelocLine();
 
   SettingsConfigEntry *memtopEntry =
       settings_find_entry(aconfig_getContext(), ACONFIG_PARAM_DEVOPS_MEMTOP);
@@ -1876,21 +1908,43 @@ void cmdGemdriveRelocAddr(const char *arg) {
   if (term_getCommandLevel() == TERM_COMMAND_LEVEL_SINGLE_KEY) {
     showTitle();
     term_printString("\n\n");
-    term_printString("Enter the relocation address (hex 0x...):\n");
-    term_printString("Use 0 or empty for auto (screen-16KB).\n\n> ");
+    if (gemdrive_isFalcon()) {
+      term_printString(
+          "Where should DevOps keep its 16 KB?\n\n"
+          "A Falcon needs the memory under the\n"
+          "screen to change the screen mode.\n\n"
+          "1 Below the largest screen (default)\n"
+          "  All screen modes work. Programs have\n"
+          "  some 600 KB less in one piece.\n\n"
+          "2 Right under the screen\n"
+          "  More memory for a program, but TOS\n"
+          "  refuses to change the screen mode.\n\n"
+          "Or type an address (hex 0x...).\n\n> ");
+    } else {
+      term_printString("Enter the relocation address (hex 0x...):\n");
+      term_printString("Use 0 or empty for auto (screen-16KB).\n\n> ");
+    }
     term_setCommandLevel(TERM_COMMAND_LEVEL_DATA_INPUT);
     return;
   }
   term_setCommandLevel(TERM_COMMAND_LEVEL_SINGLE_KEY);
   uint32_t value = 0;
+  if (arg == NULL) arg = "";
+  // A Falcon's two places; 0 and empty are the first, the default.
+  bool falcon = gemdrive_isFalcon();
+  bool second = falcon && strcmp(arg, "2") == 0;
+  if (second || (falcon && strcmp(arg, "1") == 0)) arg = "0";
   // GEMDRIVE and the Runner take the 16 KB from the relocation address up.
-  const char *why =
-      parseStAddress((arg != NULL) ? arg : "", GEMDRIVE_DEFAULT_OFFSET_BYTES, &value);
+  const char *why = parseStAddress(arg, GEMDRIVE_DEFAULT_OFFSET_BYTES, &value);
   if (why != NULL) {
     term_printString("Invalid address (");
     term_printString(why);
     term_printString("). Press SPACE to continue...\n");
     return;
+  }
+  if (falcon) {
+    settings_put_bool(aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN,
+                      second);
   }
   settings_put_integer(aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR,
                        (int)value);
@@ -2150,7 +2204,7 @@ void emul_start() {
   // CMD_GEMDRIVE_HELLO from CA_INIT (bit 27, after GEMDOS init), which
   // happens once the ST is powered on. The callback computes the
   // effective relocation address / _memtop value from aconfig overrides
-  // (or screen_base - 16 KB by default) and publishes them via shared
+  // (or the default place, gemdrive_publishSettings) and publishes them via shared
   // variables before send_sync's random-token ack returns to the m68k.
   gemdrive_init();
 

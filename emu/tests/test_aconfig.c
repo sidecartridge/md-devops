@@ -63,6 +63,28 @@ int main(int argc, char **argv) {
   CHECK_INT(aconfig_init(OURS), ACONFIG_SUCCESS);
   CHECK_STR(folder(), "/games");
 
+  /* Saved by a version without the newest settings: its values stay, and those
+   * it did not know take their defaults. */
+  SettingsContext older;
+  const size_t count = sizeof(defaultEntries) / sizeof(defaultEntries[0]);
+  SettingsConfigEntry known[sizeof(defaultEntries) / sizeof(defaultEntries[0])];
+  size_t n = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(defaultEntries[i].key, ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN) != 0)
+      known[n++] = defaultEntries[i];
+  }
+  CHECK_INT(n, count - 1);
+  settings_init(&older, known, n, aconfig_getContext()->flashSettingsOffset,
+                ACONFIG_BUFFER_SIZE, ACONFIG_MAGIC_NUMBER, ACONFIG_VERSION_NUMBER);
+  CHECK_INT(settings_put_string(&older, ACONFIG_PARAM_FOLDER, "/older"), 0);
+  CHECK_INT(settings_save(&older, true), 0);
+  CHECK_INT(aconfig_init(OURS), ACONFIG_SUCCESS);
+  CHECK_STR(folder(), "/older");
+  SettingsConfigEntry *added =
+      settings_find_entry(aconfig_getContext(), ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN);
+  CHECK(added != NULL);
+  if (added != NULL) CHECK_STR(added->value, "false");
+
   /* The last sector of the area is good; the one after it is the lookup
    * table itself, and past that is not this app's flash: no entry. */
   blank();
