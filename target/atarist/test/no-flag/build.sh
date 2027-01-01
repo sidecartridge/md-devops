@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# — NOFLAG.TOS build wrapper.
+# — NOFLAG.TOS and CACHEON.TOS build wrapper.
 #
 # Mirrors target/atarist/build.sh's pattern: invoke `make` inside
 # stcmd's docker so vasm/vlink come from the same image the main
-# cartridge uses. Output: dist/NOFLAG.TOS.
+# cartridge uses. Output: dist/NOFLAG.TOS and dist/CACHEON.TOS.
 #
 # Usage:
-#   ./build.sh             # builds dist/NOFLAG.TOS
+#   ./build.sh             # builds both
 
 set -euo pipefail
 
@@ -24,4 +24,4 @@ if [ "$make_status" -ne 0 ]; then
 fi
 
 echo
-echo "Built: $script_dir/dist/NOFLAG.TOS"
+echo "Built: $script_dir/dist/NOFLAG.TOS and CACHEON.TOS"

@@ -598,6 +598,8 @@ def main():
     threads = [threading.Thread(target=r.run) for r in runs]
     for t in threads:
         t.start()
+        if os.environ.get("EMU_CHECK_ONE_BY_ONE"):
+            t.join()
     for t in threads:
         t.join()
 

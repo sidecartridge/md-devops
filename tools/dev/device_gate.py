@@ -6,11 +6,17 @@ the mode over the Debug Probe and runs that mode's checks with
 device_check.py; at the end it prints one summary and writes gate.json with
 every check's report.
 
-The only thing it asks of you is to reset the ST when it says so (after a
-flash, and to go from one mode to the other: the Multi-device restarts from
-the probe, and the ST then has to boot again to report in). It does not wait
-for a key: it watches for the ST's report, stops the boot countdown over the
-probe the moment it comes, and goes on.
+It resets the ST itself when that is needed (after a flash, and to go from one
+mode to the other): the Multi-device restarts first, and then the probe puts a
+reset where the ST, still in the Runner or in the menu, looks for commands. If
+the ST does not report in after that, as when it hangs, it asks you to reset
+it. It does not wait for a key: it watches for the ST's report, stops the boot
+countdown over the probe the moment it comes, and goes on.
+
+On a Falcon and a TT the programs run once more with TOS's "cache inhibit" flag
+for the cartridge cleared (NOFLAG.TOS), and on a Falcon SCRMODE.TOS goes
+through the screen modes, at the end also with DevOps right under the screen
+([R] 2), where TOS has to refuse the changes; [R] goes back to 1 after it.
 
 Needs: the device on the network, the Debug Probe, a debug build (the
 probe's key and countdown commands use the debug mailbox), the test programs
@@ -20,6 +26,7 @@ Usage:
   tools/dev/device_gate.py                        [U] and [G], the full set
   tools/dev/device_gate.py --modes g --quick      [G] only, one round, no IOSTRESS
   tools/dev/device_gate.py --flash                flash the debug build first
+  tools/dev/device_gate.py --flash-elf FILE       flash this one, built before
 
 This tool is this app's own (it drives the app through its HTTP API), like
 smoke.py and device_check.py: it is not one of the portable probe tools.
@@ -50,7 +57,12 @@ PROGS = {
     "holdopen": TEST / "hold-open/dist/HOLDOPEN.TOS",
     "mstespd": TEST / "mste-speed/dist/MSTESPD.TOS",
     "dbgbytes": TEST / "debug-bytes/dist/DBGBYTES.TOS",
+    "noflag": TEST / "no-flag/dist/NOFLAG.TOS",
+    "scrmode": TEST / "screen-modes/dist/SCRMODE.TOS",
 }
+# What the ST is running, as the command that resets it from there.
+IN_RUNNER, IN_MENU = "RUNNER_ADV_CMD_RESET", "DISPLAY_COMMAND_RESET"
+SELF_RESET_S = 90  # an ST of 4 MB, and a Falcon that waits for its drives
 
 
 def swd(*argv: str) -> tuple[int, str]:
@@ -64,6 +76,7 @@ class Gate:
         self.args = args
         self.api = st_programs.Api(args.host)
         self.runs = []  # {"mode", "name", "exit", "report"}
+        self.st_in = None  # IN_RUNNER or IN_MENU while the RP restarts
 
     def say(self, text: str):
         print(f"\n>>> {text}", flush=True)
@@ -82,22 +95,56 @@ class Gate:
                 time.sleep(2)
         return False
 
+    def where_is_the_st(self):
+        """Before the RP restarts: what the ST runs then goes on without it."""
+        try:
+            if self.api.get("/api/v1/runner").get("active"):
+                return IN_RUNNER
+            return IN_MENU if self.machine().get("checked_in") else None
+        except (OSError, RuntimeError):
+            return None
+
+    def checked_in(self, timeout: float) -> bool:
+        end = time.time() + timeout
+        while True:
+            try:
+                if self.machine().get("checked_in"):
+                    return True
+            except (OSError, RuntimeError):
+                pass
+            if time.time() >= end:
+                return False
+            time.sleep(0.5)
+
+    def reset_st(self):
+        """Reset the ST from the cartridge. The RP has restarted and is up, and
+        what the ST ran before still reads the command word: the Runner's hook
+        from its interrupt, the menu from its loop."""
+        # The countdown would put a command of its own there.
+        swd("app", "countdown_stop")
+        rc, out = swd("sentinel", self.st_in)
+        self.st_in = None
+        if rc != 0:
+            print(f"swd.py sentinel: {out}")
+        elif self.checked_in(SELF_RESET_S):
+            print("the ST was reset from the cartridge")
+
     def to_menu(self) -> bool:
         """The setup menu, with the ST checked in and the countdown stopped."""
         runner = self.api.get("/api/v1/runner")
         if runner.get("active"):
             # A mode is running: only a restart of the RP shows the menu again.
+            self.st_in = self.where_is_the_st()
             swd("reset")
             time.sleep(3)
             if not self.wait_for_device():
                 print("the device did not come back after the reset")
                 return False
+        if self.st_in and not self.machine().get("checked_in"):
+            self.reset_st()
         if not self.machine().get("checked_in"):
             self.say("RESET THE ST NOW (its reset button). Waiting for it to report in...")
-            end = time.time() + self.args.reset_timeout
-            while time.time() < end and not self.machine().get("checked_in"):
-                time.sleep(0.5)
-            if not self.machine().get("checked_in"):
+            if not self.checked_in(self.args.reset_timeout):
                 print(f"the ST did not report in within {self.args.reset_timeout:.0f} s")
                 return False
         swd("app", "countdown_stop")
@@ -108,6 +155,7 @@ class Gate:
         return True
 
     def start_mode(self, mode: str) -> bool:
+        time.sleep(self.args.menu_wait)
         rc, out = swd("key", mode)
         if rc != 0:
             print(f"swd.py key {mode}: {out}")
@@ -159,8 +207,43 @@ class Gate:
         self.runs.append({"mode": mode, "name": name, "exit": rc,
                           "report": str(report[-1].relative_to(ROOT)) if report else None})
 
+    def second_place(self, modes):
+        """A Falcon with DevOps right under the screen: TOS refuses every change
+        of mode but the one to the size it has, and GEMDRIVE works on."""
+        for mode in modes:
+            self.say(f"[{mode.upper()}], DevOps right under the screen")
+            try:
+                if not (self.to_menu() and self.place("2") and self.start_mode(mode)):
+                    self.runs.append({"mode": mode, "name": "under the screen: start",
+                                      "exit": 1, "report": None})
+                    continue
+                self.check(mode, "screen modes, under the screen", "--run",
+                           f"{PROGS['scrmode']}@50", "--run",
+                           str(PROGS["gdtest"]))
+            finally:
+                # It is a setting, and stays after a restart.
+                back = self.to_menu() and self.place("1")
+                self.runs.append({"mode": mode, "name": "[R] back to 1",
+                                  "exit": 0 if back else 1, "report": None})
+
+    def place(self, answer: str) -> bool:
+        """[R] on a Falcon, answered at the menu, and the menu line it changes."""
+        for key in ("r", answer, "\r"):
+            rc, out = swd("key", key)
+            if rc != 0:
+                print(f"swd.py key: {out}")
+                return False
+            time.sleep(1)
+        rc, text = swd("text")
+        line = next((l for l in text.splitlines() if "[R]" in l), "")
+        print(f"menu: {line.strip()}")
+        return rc == 0 and f"[R]eloc addr: {answer} " in line
+
     def mode_checks(self, mode: str):
         rounds = "1" if self.args.quick else "3"
+        machine = self.machine().get("machine")
+        if machine == "falcon":
+            self.check(mode, "screen modes", "--run", str(PROGS["scrmode"]))
         progs = []
         for key in ("gdtest", "gdmore", "loadtest", "hellodbg", "conterm"):
             progs += ["--run", str(PROGS[key])]
@@ -177,7 +260,10 @@ class Gate:
                    "--soak-cycles", "4" if self.args.quick else "20")
         if self.machine().get("machine") == "megaste":
             self.check(mode, "Mega STE cache", "--check", "cache")
-        # Last: it resets the ST.
+        if machine in ("falcon", "tt"):
+            self.check(mode, "TOS's cartridge flag cleared", "--run", str(PROGS["noflag"]),
+                       "--run", str(PROGS["loadtest"]), "--run", str(PROGS["gdtest"]))
+        # Last: it resets the ST, which also puts TOS's flag back.
         self.check(mode, "reset, then run", "--check", "reset-run", "--run", str(PROGS["gdtest"]))
 
     def run(self) -> int:
@@ -186,9 +272,13 @@ class Gate:
             print("build the test programs first (tools/dev/check.sh builds them): "
                   + ", ".join(missing))
             return 1
-        if self.args.flash:
-            if subprocess.run([str(DEV / "flash.sh"), "debug", "--probe"]).returncode != 0:
+        if self.args.flash or self.args.flash_elf:
+            self.st_in = self.where_is_the_st()
+            cmd = ([sys.executable, str(DEV / "swd.py"), "program", self.args.flash_elf]
+                   if self.args.flash_elf else [str(DEV / "flash.sh"), "debug", "--probe"])
+            if subprocess.run(cmd).returncode != 0:
                 return 1
+            time.sleep(3)
         if not self.wait_for_device():
             print(f"the device does not answer at {self.args.host}")
             return 1
@@ -206,6 +296,8 @@ class Gate:
             if self.args.setup and not self.setup(mode):
                 continue
             self.mode_checks(mode)
+        if self.machine().get("machine") == "falcon":
+            self.second_place(self.args.modes)
         machine = self.machine()
         gate = {"host": self.args.host, "build": health.get("build"), "started": started,
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "st": machine, "runs": self.runs}
@@ -228,6 +320,11 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true",
                     help="one round of the programs, no IOSTRESS")
     ap.add_argument("--flash", action="store_true", help="flash the debug build first")
+    ap.add_argument("--flash-elf", metavar="FILE",
+                    help="flash this debug build first, without building")
+    ap.add_argument("--menu-wait", type=float, default=0, metavar="SECONDS",
+                    help="stay at the menu this long before starting a mode (default 0: a "
+                    "Falcon's TOS tests its memory if [G] starts soon after a cold reset)")
     ap.add_argument("--setup", metavar='"PROG ARGS"',
                     help="a program to run with its arguments once each mode is up, before "
                     "the checks, e.g. \"target/atarist/test/mste-speed/dist/MSTESPD.TOS 8\"")

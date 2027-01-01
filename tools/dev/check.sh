@@ -10,7 +10,8 @@
 #                              GDTEST and CONTERM on an ST, an STE and a Mega
 #                              STE under [U] and [G], and LOADTEST and GDTEST
 #                              on TOS 1.00 and 1.02; the first three and
-#                              SCRMODE on a Falcon, the first two on a TT; the menu of a
+#                              SCRMODE on a Falcon, SCRMODE, NOFLAG and LOADTEST
+#                              on one with a VGA monitor, the first two on a TT; the menu of a
 #                              Falcon that starts in ST medium; the RAM of an
 #                              ST with 512 KB and 2 MB;
 #                              LOADTEST on a TT with TT RAM;
@@ -75,7 +76,7 @@ step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
 if [ "$quick" -eq 0 ]; then
   # First, so the firmware the next steps build carries this cartridge.
   step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
-  for t in gemdos-io gemdos-more loader io-stress conterm hold-open debug-bytes mste-speed screen-modes; do
+  for t in gemdos-io gemdos-more loader io-stress conterm hold-open debug-bytes mste-speed screen-modes no-flag; do
     step "test program: $t" "target/atarist/test/$t/build.sh"
   done
 fi
@@ -92,6 +93,7 @@ if [ "$quick" -eq 0 ]; then
   I=target/atarist/test/io-stress/dist/IOSTRESS.TOS
   C=target/atarist/test/conterm/dist/CONTERM.TOS
   S=target/atarist/test/screen-modes/dist/SCRMODE.TOS
+  N=target/atarist/test/no-flag/dist/NOFLAG.TOS
   # Each program more than once: some faults need a second or third launch.
   step "ST, STE, Mega STE under [U]" \
     emu --machine all --run "$L@0" --run "$G@0" --run "$G@0" --run "$G@0" --run "$C@0" --reset warm
@@ -105,13 +107,15 @@ if [ "$quick" -eq 0 ]; then
   step "ST with 2 MB" emu --machine st2m
   step "Falcon under [U]" \
     emu --machine falcon --run "$L@0" --run "$G@0" --run "$G@0" --run "$C@0" --run "$S@0" --reset warm
+  EMU_CHECK_HATARI_ARGS="--monitor vga --mmu on" step "Falcon on a VGA monitor" \
+    emu --machine falcon --run "$S@0" --run "$N@0" --run "$L@0"
   step "Falcon with 14 MB" emu --machine falcon14
   step "Falcon that starts in ST medium" emu --machine falconmed
   step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0" --run "$G@0" --run "$C@0" --run "$S@0"
   # [R] with 2: as before the choice was there, and TOS refuses to change the
-  # mode (5 of SCRMODE's 6; the other is the one it has).
+  # mode (SCRMODE's 50).
   step "Falcon with the 16 KB under the screen" \
-    emu --machine falcon --mode g --menu-keys r2. --run "$S@5" --run "$L@0" --run "$G@0"
+    emu --machine falcon --mode g --menu-keys r2. --run "$S@50" --run "$L@0" --run "$G@0"
   step "TT under [U]" emu --machine tt --run "$L@0" --run "$G@0"
   step "TT under [G]" emu --machine tt --mode g --run "$L@0" --run "$G@0"
   step "TT with TT RAM" emu --machine ttram --run "$L@0"

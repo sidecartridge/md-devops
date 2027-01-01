@@ -22,6 +22,7 @@ Usage:
     python3 tools/dev/swd.py key CHAR [--shift] [--scan N] [--elf ELF]
     python3 tools/dev/swd.py app NAME [--elf ELF]
     python3 tools/dev/swd.py inject COMMAND_ID [WORD ...] [--elf ELF]
+    python3 tools/dev/swd.py sentinel VALUE [--hold-ms MS] [--elf ELF]
     python3 tools/dev/swd.py crash [--elf ELF]
     python3 tools/dev/swd.py postmortem [--elf ELF] [--leave-halted]
 
@@ -57,6 +58,11 @@ a stuck override.
 given 16-bit payload words after the random token, and `app` an app command
 named by a DEVHOOKS_APP_<NAME> define, with optional 16-bit payload words, for
 example `app countdown_stop` or `app heap_hold 16`.
+
+`sentinel` writes VALUE, a number or a define of rp/src/include, to the command
+word the ST polls in the cartridge window, holds it a second and puts NOP back,
+so that the ST acts on it once. `DISPLAY_COMMAND_RESET` resets an ST that shows
+the menu; it needs nothing from the firmware, in any build.
 
 `crash` explains the last reboot without stopping the RP: the watchdog reason
 and scratch registers and, when the ELF has them, the breadcrumb the firmware
@@ -582,6 +588,29 @@ def cmd_inject(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sentinel(args: argparse.Namespace) -> int:
+    elf = matching_elf(args.elf)
+    value = include_defines().get(args.value)
+    if value is None:
+        try:
+            value = int(args.value, 0)
+        except ValueError:
+            raise SwdError(f"no {args.value} define in rp/src/include") from None
+    base, defs = cartridge_window(elf)
+    address = base + defs["CHANDLER_CMD_SENTINEL_OFFSET"]
+    # A big-endian long of the ST: two RP-order 16-bit words, the high one first.
+    word = ((value & 0xFFFF) << 16) | (value >> 16)
+    try:
+        openocd(f"mww 0x{address:08x} 0x{word:08x}", f"sleep {args.hold_ms}",
+                f"mww 0x{address:08x} 0")
+    finally:
+        # Left there, a reset would repeat at every boot.
+        if read_word(address) == word:
+            openocd(f"mww 0x{address:08x} 0")
+    print(f"sentinel 0x{value:x} held {args.hold_ms} ms")
+    return 0
+
+
 def cmd_app(args: argparse.Namespace) -> int:
     elf = matching_elf(args.elf)
     name = "DEVHOOKS_APP_" + args.name.upper()
@@ -815,6 +844,12 @@ def build_parser() -> argparse.ArgumentParser:
     ij.add_argument("words", nargs="*")
     ij.add_argument("--elf")
     ij.set_defaults(func=cmd_inject)
+
+    st = sub.add_parser("sentinel", help="give the ST a command, once")
+    st.add_argument("value", help="a number or a define of rp/src/include")
+    st.add_argument("--hold-ms", type=int, default=1000)
+    st.add_argument("--elf")
+    st.set_defaults(func=cmd_sentinel)
 
     cr = sub.add_parser("crash", help="explain the last reboot")
     cr.add_argument("--elf")

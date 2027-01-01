@@ -76,6 +76,7 @@ python3 tools/dev/swd.py select short                            # press SELECT 
 python3 tools/dev/swd.py key g                                   # a keystroke, as if typed on the ST
 python3 tools/dev/swd.py app countdown_stop                      # app command (countdown_restart too)
 python3 tools/dev/swd.py inject 0x0001 0x0067 0                  # any protocol command
+python3 tools/dev/swd.py sentinel DISPLAY_COMMAND_RESET          # reset an ST that shows the menu
 python3 tools/dev/swd.py crash                                   # why did it last reboot?
 python3 tools/dev/swd.py postmortem                              # halt, backtraces, resume
 ```
@@ -196,6 +197,7 @@ own, not one of the portable tools. The running and judging is in `st_programs.p
 ```bash
 tools/dev/device_gate.py --host 192.168.1.66            # [U] and [G], the full set
 tools/dev/device_gate.py --host 192.168.1.66 --flash    # flash the debug build first
+tools/dev/device_gate.py --flash-elf FILE               # flash one built before, without building
 tools/dev/device_gate.py --modes g --quick              # [G] only, one round, no IOSTRESS
 ```
 
@@ -204,8 +206,12 @@ mode it brings the device to the setup menu (restarting the RP over the probe wh
 running), starts the mode with `swd.py key`, and runs `device_check.py`: GDTEST, GDMORE,
 LOADTEST, HELLODBG and CONTERM three rounds with the transfer and locked checks, IOSTRESS beside
 `runner adv meminfo` (and, under `[G]`, beside `runner meminfo`), the Runner soak, on a
-Mega STE the cache check, then reset-then-run. The only
-thing it asks is "RESET THE ST NOW", after a flash and between the modes; it does not wait for a
+Mega STE the cache check, then reset-then-run. On a Falcon and a TT the programs run again after
+`NOFLAG.TOS`, and on a Falcon `SCRMODE.TOS` goes through the screen modes, at the end also with
+`[R]` at 2, which it puts back to 1. After a flash and between the modes it resets the ST itself:
+the RP restarts first, and `swd.py sentinel` then puts a reset where the ST, still in the Runner or
+the menu, looks for commands. Only an ST that does not report in within 90 s, as one that hangs, is
+asked for with "RESET THE ST NOW". It does not wait for a
 key but for the ST's report (`GET /api/v1/system/machine`), and stops the boot countdown over the
 probe the moment it comes. One summary at the end, and `logs/device/gate-<time>.json` with every
 check's report. Needs a `debug` build (the probe's key and countdown commands use its mailbox)
@@ -246,13 +252,14 @@ Runner's saved return address was found (`b ($3706).l ! ($3706).l :trace :quiet 
 ```bash
 tools/dev/check.sh            # everything below, about half an hour
 tools/dev/check.sh --quick    # the unit tests only, about a minute
+EMU_CHECK_ONE_BY_ONE=1 tools/dev/check.sh   # one emulator at a time, on a busy computer
 ```
 
 One command and one exit code (the number of steps that failed) for everything that needs no
 device: the CLI's unit tests (`cli/test_sidecart.py`), the firmware's unit tests (`emu/tests`, see
 its README), and the ST test programs in EmuMD: `LOADTEST.TOS` and `GDTEST.TOS` on an ST, an STE and
 a Mega STE under `[U]` and `[G]` and on TOS 1.00 and 1.02, each more than once, both on a Falcon (with
-`SCRMODE.TOS`, which changes the screen mode) and a TT, the RAM an ST with 512 KB or 2 MB reports, every byte
+`SCRMODE.TOS`, which changes the screen mode, also on a VGA monitor) and a TT, the RAM an ST with 512 KB or 2 MB reports, every byte
 value on the debug channel (`DBGBYTES.TOS`), and `IOSTRESS.TOS` with a Runner command repeated beside it. The full run rebuilds the cartridge and the test programs
 first, so it needs Docker (`stcmd`) and EmuMD's Hatari, and leaves `target_firmware.h` with a new
 build time, as every build does. Like `emu_check.py` and `smoke.py` it is this app's own, not one of

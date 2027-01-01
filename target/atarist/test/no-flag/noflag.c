@@ -7,6 +7,13 @@
  * it sends "ABCDEFGH" in the older form and in the even one. Nothing is
  * written to disk. Exit code: 0 done, 2 not a 68030, 3 no page descriptor,
  * 4 the flag is still there.
+ *
+ * CACHEON.TOS is the same with the data cache left on, as TOS turns it on: the
+ * harder half, which may stop the machine. It then writes CACHEON.TMP in 16
+ * pieces, every second one after debug bytes whose addresses a later send
+ * uses again: answered from the cache, the send is lost and goes out again
+ * after its timeout. Exit code also 5, a write failed, and 6, most of the
+ * writes after debug bytes were slow.
  */
 #include <mint/osbind.h>
 
@@ -32,7 +39,7 @@ static void hex(const char *name, unsigned long v) {
   out(name); out(b);
 }
 
-static unsigned long cpu, tc, *desc, dval;
+static unsigned long cpu, tc, *desc, dval, cacr;
 
 /* The descriptor of the cartridge's page, found with PTEST. */
 static long look(void) {
@@ -58,7 +65,11 @@ static long clear_flag(void) {
   unsigned long v;
   int i;
   __asm__ volatile(CHIP "movec %%cacr,%0" UNCHIP : "=d"(v));
+#ifdef CACHE_ON
+  v = v | 0x3900UL; /* data cache on and emptied, as TOS has it */
+#else
   v = (v & ~0x3100UL) | 0x0800UL; /* data cache off and emptied */
+#endif
   __asm__ volatile(CHIP "movec %0,%%cacr" UNCHIP : : "d"(v));
   *(volatile unsigned long *)desc = dval & ~CI;
   __asm__ volatile(CHIP "pflusha" UNCHIP : : : "memory");
@@ -70,6 +81,50 @@ static long clear_flag(void) {
   return (long)*desc;
 }
 
+static long read_cacr(void) {
+  __asm__ volatile(CHIP "movec %%cacr,%0" UNCHIP : "=d"(cacr));
+  return 0;
+}
+
+#ifdef CACHE_ON
+#define WRITES 16
+#define SLOW 20 /* ticks of 200 Hz; a write that is not sent twice takes 2 */
+static unsigned long ticks[WRITES];
+static int bad;
+
+/* In supervisor mode, GEMDRIVE's own: the cache keeps its entries apart from
+ * those of user mode. */
+static long write_pieces(void) {
+  static char buf[256];
+  long f = Fcreate("CACHEON.TMP", 0);
+  int i, k;
+  if (f < 0) return bad = 1;
+  for (k = 0; k < WRITES; k++) {
+    unsigned long start;
+    if (k & 1) for (i = 128; i < 256; i++) emit_even(i);
+    start = *(volatile unsigned long *)0x4BA;
+    if (Fwrite((short)f, 256, buf) != 256) bad = 1;
+    ticks[k] = *(volatile unsigned long *)0x4BA - start;
+  }
+  Fclose((short)f);
+  Fdelete("CACHEON.TMP");
+  return 0;
+}
+
+static int writes(void) {
+  int k, slow = 0;
+  long old = Super(0L);
+  write_pieces();
+  Super((void *)old);
+  for (k = 0; k < WRITES; k++) {
+    hex(k & 1 ? "ticks after debug bytes " : "ticks ", ticks[k]);
+    /* A card is slow now and then: one or two say nothing. */
+    if ((k & 1) && ticks[k] > SLOW) slow++;
+  }
+  return bad ? 5 : slow >= WRITES / 4 ? 6 : 0;
+}
+#endif
+
 int main(void) {
   long r = Supexec(look);
   if (r != 0) {
@@ -80,7 +135,13 @@ int main(void) {
   hex("was ", dval);
   dval = (unsigned long)Supexec(clear_flag);
   hex("now ", dval);
+  Supexec(read_cacr);
+  hex("CACR ", cacr);
   if (dval & CI) return 4;
   out("NOFLAG: cleared until a reset\r\n");
+#ifdef CACHE_ON
+  return writes();
+#else
   return 0;
+#endif
 }
