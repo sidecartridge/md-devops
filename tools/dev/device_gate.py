@@ -62,6 +62,8 @@ PROGS = {
 }
 # What the ST is running, as the command that resets it from there.
 IN_RUNNER, IN_MENU = "RUNNER_ADV_CMD_RESET", "DISPLAY_COMMAND_RESET"
+# What a request raises when the device is gone or answers with an error.
+NO_ANSWER = (OSError, RuntimeError)
 SELF_RESET_S = 90  # an ST of 4 MB, and a Falcon that waits for its drives
 
 
@@ -70,7 +72,8 @@ def swd(*argv: str) -> tuple[int, str]:
         out = subprocess.run([sys.executable, str(DEV / "swd.py"), *argv],
                              capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
-        return 1, "no answer in 120 s"
+        # Killed, so a command it was giving the ST may not have been cleared.
+        return 1, "no answer in 120 s; a command may still be there: restart the RP"
     return out.returncode, (out.stdout + out.stderr).strip()
 
 
@@ -227,7 +230,7 @@ class Gate:
                 # It is a setting, and stays after a restart.
                 try:
                     back = self.to_menu() and self.place("1")
-                except OSError as err:
+                except NO_ANSWER as err:
                     print(f"[R] may still be 2: {err}")
                     back = False
                 self.runs.append({"mode": mode, "name": "[R] back to 1",
@@ -273,6 +276,18 @@ class Gate:
         # Last: it resets the ST, which also puts TOS's flag back.
         self.check(mode, "reset, then run", "--check", "reset-run", "--run", str(PROGS["gdtest"]))
 
+    def all_modes(self):
+        for mode in self.args.modes:
+            self.say(f"[{mode.upper()}]")
+            if not self.to_menu() or not self.start_mode(mode):
+                self.runs.append({"mode": mode, "name": "start", "exit": 1, "report": None})
+                continue
+            if self.args.setup and not self.setup(mode):
+                continue
+            self.mode_checks(mode)
+        if self.machine().get("machine") == "falcon":
+            self.second_place(self.args.modes)
+
     def run(self) -> int:
         missing = [str(p.relative_to(ROOT)) for p in PROGS.values() if not p.is_file()]
         if missing:
@@ -295,17 +310,16 @@ class Gate:
                   "mailbox (--flash puts one on)")
             return 1
         started = time.strftime("%Y-%m-%d %H:%M:%S")
-        for mode in self.args.modes:
-            self.say(f"[{mode.upper()}]")
-            if not self.to_menu() or not self.start_mode(mode):
-                self.runs.append({"mode": mode, "name": "start", "exit": 1, "report": None})
-                continue
-            if self.args.setup and not self.setup(mode):
-                continue
-            self.mode_checks(mode)
-        if self.machine().get("machine") == "falcon":
-            self.second_place(self.args.modes)
-        machine = self.machine()
+        machine = {}
+        try:
+            machine = self.machine()
+            self.all_modes()
+            machine = self.machine() or machine
+        except NO_ANSWER as err:
+            # What was done so far is still worth its summary and its file.
+            print(f"the device stopped answering: {err}")
+            self.runs.append({"mode": "-", "name": "the device answers", "exit": 1,
+                              "report": None})
         gate = {"host": self.args.host, "build": health.get("build"), "started": started,
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S"), "st": machine, "runs": self.runs}
         out = DEV / "logs" / "device" / f"gate-{time.strftime('%Y%m%d-%H%M%S')}.json"

@@ -407,7 +407,7 @@ class Run:
                     # removed from the card and never starts.
                     time.sleep(10)
                     if self.args.memory_test:
-                        self.wait_log("DESKTOP.INF", 300)
+                        self.record("desktop", self.wait_log("DESKTOP.INF", 300))
                         self.check_memory_test()
                     gone = not (self.sd / "devops" / "DEVOPS.ACC").exists()
                     quiet = "accessory HELLO" not in self.log.read_text(errors="replace")
@@ -566,16 +566,19 @@ class Run:
         self.record("menu", depth > 0.6 and odd < 0.1, f"down to {depth:.0%} of the screen"
                     + (f", {odd:.0%} of it in narrow pixels" if odd >= 0.1 else ""))
 
+    def odd_cookie_jar(self):
+        """A TOS before 1.06 has no cookie jar and keeps the pointer through a
+        reset: an odd one a program left crashed the next boot."""
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        if (ROOT / tos).read_bytes()[2:4] < b"\x01\x06":
+            self.hatari("hatari-debug w $5a0 0 1 $23 $45")
+            time.sleep(0.5)
+
     def reset(self):
         if not self.args.reset:
             return
         boots = self.log.read_text(errors="replace").count("GEMDRIVE HELLO")
-        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
-        if (ROOT / tos).read_bytes()[2:4] < b"\x01\x06":
-            # It has no cookie jar and keeps the pointer through a reset: an
-            # odd one a program left crashed the next boot.
-            self.hatari("hatari-debug w $5a0 0 1 $23 $45")
-            time.sleep(0.5)
+        self.odd_cookie_jar()
         self.hatari(f"hatari-shortcut {self.args.reset}reset")
         if (self.record(f"{self.args.reset} reset",
                         self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
@@ -603,6 +606,7 @@ class Run:
         self.record("upload", ok, f"{len(data)} bytes, {detail}")
 
     def run_programs(self, programs=None, first=1):
+        self.odd_cookie_jar()
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
         try:

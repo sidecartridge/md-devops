@@ -46,6 +46,8 @@ static long look(void) {
   unsigned long *jar = *(unsigned long **)0x5A0;
   register unsigned long *found __asm__("a1") = 0;
   register unsigned long at __asm__("a0") = OLD;
+  /* TOS before 1.06 has no cookie jar; its pointer can hold anything. */
+  if (*(unsigned short *)(*(unsigned long *)0x4F2 + 2) < 0x0106) return 2;
   for (; jar != 0 && jar[0] != 0; jar += 2) {
     if (jar[0] == 0x5F435055UL) cpu = jar[1]; /* '_CPU' */
   }

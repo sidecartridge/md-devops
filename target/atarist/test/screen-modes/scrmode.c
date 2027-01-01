@@ -38,6 +38,8 @@ static void hex(const char *name, unsigned long v) {
 
 static long machine(void) {
   long *jar = *(long **)0x5A0;
+  /* TOS before 1.06 has no cookie jar; its pointer can hold anything. */
+  if (*(unsigned short *)(*(unsigned long *)0x4F2 + 2) < 0x0106) return 0;
   for (; jar && jar[0]; jar += 2)
     if (jar[0] == 0x5F4D4348L) return jar[1]; /* _MCH */
   return 0;
