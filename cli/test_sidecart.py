@@ -255,6 +255,16 @@ class MachineTests(unittest.TestCase):
             self.assertIn(text, out)
         self.assertNotIn("(!)", out)
 
+    def test_machine_without_banks(self) -> None:
+        for machine in ("tt", "falcon"):
+            self._set_response(200, {
+                "ok": True, "checked_in": True, "mch": "0x00030000", "machine": machine,
+                "tos": None, "phystop": 4194304, "ram_kb": 4096, "phystop_mismatch": False,
+                "screen_base": 4161536})
+            code, out, _err = _run_cli(["--host", self.server.host, "machine"])
+            self.assertEqual(code, sidecart.EXIT_OK)
+            self.assertIn("0x400000, 4096 KB of ST RAM", out)
+
     def test_machine_not_checked_in(self) -> None:
         self._set_response(200, {
             "ok": True, "checked_in": False, "mch": None, "machine": None, "tos": None,
@@ -1294,7 +1304,7 @@ class RunnerMeminfoTests(unittest.TestCase):
     def test_runner_meminfo_unknown_mmu(self) -> None:
         self._set_response(200, {
             "ok": True,
-            "membottom": 0, "memtop": 0, "phystop": 0,
+            "membottom": 0, "memtop": 0, "phystop": 0x400000,
             "screenmem": 0, "basepage": 0,
             "bank0_kb": 0, "bank1_kb": 0,
             "decoded": False,
@@ -1302,7 +1312,8 @@ class RunnerMeminfoTests(unittest.TestCase):
         code, out, _err = _run_cli(
             ["--host", self.server.host, "runner", "meminfo"])
         self.assertEqual(code, sidecart.EXIT_OK)
-        self.assertIn("unrecognised MMU config", out)
+        self.assertIn("not known", out)
+        self.assertIn("ST RAM            : 4096 KB", out)
 
     def test_runner_meminfo_json(self) -> None:
         self._set_response(200, {

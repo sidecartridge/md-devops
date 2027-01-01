@@ -156,7 +156,7 @@ RUNNER_ADV_LOAD_BUF		equ (APP_FREE_ADDR + RUNNER_ADV_LOAD_BUF_OFFSET)
 ; for instructions but the VBL ISR fires every frame — RAM is
 ; safer). Target address is gemdrive_reloc + RUNNER_ABOVE_GEMDRIVE_OFFSET,
 ; placing RUNNER_BLOB above the GEMDRIVE blob inside the consolidated
-; 16 KB protected region [screen_base - 16 KB, screen_base). The offset
+; 16 KB protected region. The offset
 ; is GEMDRIVE_BLOB_SIZE ($1400) + $400 slack between the blobs.
 RUNNER_BLOB_CART_ADDR		equ (ROM4_ADDR + $1C00)		; cartridge source
 RUNNER_BLOB_SIZE_BYTES		equ $C00			; matches devops.ld slot
@@ -242,7 +242,7 @@ runner_entry:
 	; RP-side already lowered _memtop to cover), then jmps into the
 	; relocated copy at runner_post_reloc. No need to re-patch
 	; _memtop here: gemdrive_install already set it to gemdrive_reloc
-	; (= screen_base − 16 KB) which protects RUNNER_BLOB too. The
+	; which protects RUNNER_BLOB too. The
 	; cartridge-ROM source is unused after the copy; the RAM copy
 	; is what actually executes for the lifetime of this Runner
 	; session. The whole module is PC-relative so labels resolve

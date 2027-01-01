@@ -306,8 +306,9 @@ def cmd_machine(args: argparse.Namespace) -> int:
         print("TOS             : not reported")
     ram = parsed.get("ram_kb")
     mismatch = "  (!) TOS and the MMU disagree" if parsed.get("phystop_mismatch") else ""
+    where = "of ST RAM" if parsed.get("machine") in ("tt", "falcon") else "in the banks"
     print(f"phystop         : 0x{parsed.get('phystop', 0):06X}"
-          f"{f', {ram} KB in the banks' if ram else ''}{mismatch}")
+          f"{f', {ram} KB {where}' if ram else ''}{mismatch}")
     print(f"screen          : 0x{parsed.get('screen_base', 0):06X}")
     return EXIT_OK
 
@@ -889,7 +890,8 @@ def _print_meminfo(parsed: dict) -> None:
         print(f"bank 1    [$FF8001 nibble] : {b1} KB")
         print(f"total RAM         : {b0 + b1} KB")
     else:
-        print(f"banks     [$FF8001 nibble] : (unrecognised MMU config)")
+        print("banks     [$FF8001 nibble] : not known (none on a TT and a Falcon)")
+        print(f"ST RAM            : {parsed.get('phystop', 0) >> 10} KB, up to phystop")
 
 
 def cmd_runner_adv_meminfo(args: argparse.Namespace) -> int:

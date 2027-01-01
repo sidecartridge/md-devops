@@ -11,6 +11,7 @@
 #include "display.h"
 #include "emul.h"
 #include "ff.h"
+#include "gemdrive.h"
 #include "pico/time.h"
 #include "settings.h"
 #include "tprotocol.h"
@@ -125,6 +126,14 @@ static void __not_in_flash_func(runner_command_cb)(
       if ((snap.bank0_kb == 512 || snap.bank0_kb == 2048) &&
           snap.bank1_kb == 128 &&
           snap.phystop == ((uint32_t)snap.bank0_kb << 10)) {
+        snap.bank1_kb = 0;
+      }
+      // A TT and a Falcon have no such banks: their register, decoded as the
+      // ST's, gave a Falcon with 4 MB 256 KB.
+      gemdrive_machine_t st;
+      gemdrive_getMachine(&st);
+      if ((st.machine >> 16) == 2 || (st.machine >> 16) == 3) {
+        snap.bank0_kb = 0;
         snap.bank1_kb = 0;
       }
       uint32_t now_ms = (uint32_t)to_ms_since_boot(get_absolute_time());

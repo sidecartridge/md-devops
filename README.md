@@ -224,7 +224,7 @@ Select an option: ▌
 
 | Section | What it shows | Keys |
 | --- | --- | --- |
-| **GEMDRIVE** | Which microSD folder is mounted as the emulated drive, the drive letter assigned to it, the GEMDRIVE relocation address (`auto` = `screen_base − 16 KB`), the patched `_memtop` value, whether `[G]` brings the GEMDRIVE Runner, the read-only `_phystop` value (`$42E`) the ST reports, and the read-only screen-memory base (`_v_bas_ad`, `$44E`). A `(!)` marker on the Phystop line means TOS' phystop disagrees with the silicon's MMU bank-config — a reset-resistant program lowered phystop and survived warm reset; **only a power-cycle restores it**. The hard-drive icon appears whenever the section is live. | `[o]` change folder, `[d]` change drive letter, `[r]` change reloc addr, `[t]` change `_memtop`, `[n]` turn the GEMDRIVE Runner on or off. (Phystop and Screenmem are read-only.) |
+| **GEMDRIVE** | Which microSD folder is mounted as the emulated drive, the drive letter assigned to it, the GEMDRIVE relocation address (`auto` = `screen_base − 16 KB`; [on a Falcon](#where-the-16-kb-go-on-a-falcon), one of two places), the patched `_memtop` value, whether `[G]` brings the GEMDRIVE Runner, the read-only `_phystop` value (`$42E`) the ST reports, and the read-only screen-memory base (`_v_bas_ad`, `$44E`). A `(!)` marker on the Phystop line means TOS' phystop disagrees with the silicon's MMU bank-config — a reset-resistant program lowered phystop and survived warm reset; **only a power-cycle restores it**. The hard-drive icon appears whenever the section is live. | `[o]` change folder, `[d]` change drive letter, `[r]` change reloc addr, `[t]` change `_memtop`, `[n]` turn the GEMDRIVE Runner on or off. (Phystop and Screenmem are read-only.) |
 | **Adv [V]ector** | Which interrupt vector the Advanced Runner installs its hook into — `vbl ($70)` or `etv_timer ($400)`. See *Picking a hook vector* below for the trade-off. The cog icon appears whenever the section is live. | `[V]` toggle between `vbl` / `etv_timer`. |
 | **API Endpoint** | mDNS hostname and the IP DHCP leased. The Wi-Fi icon appears once the network is up; if there's no IP yet (Wi-Fi still associating) the icon is hidden. | (read-only) |
 | **USB CDC (Debug serial)** | `connected` / `disconnected` — live-refreshed as you plug or unplug a USB cable into the Pico. The lightbulb icon flips in lock-step. | (read-only) |
@@ -280,6 +280,19 @@ need the ISR to fire periodically). `runner adv jump` and
 `runner adv load` need `vbl ($70)` specifically, which is why
 that's the default.
 
+### Where the 16 KB go on a Falcon
+
+DevOps keeps 16 KB in the ST's memory. A Falcon's TOS gives each screen mode a
+screen of its own size and needs the memory under the present one for it, so
+there `[R]` asks which place to use:
+
+| `[R]` | Place | Screen modes | Largest block for a program (4 MB) |
+| --- | --- | --- | --- |
+| `1` (default) | Below the largest screen, 768 × 480 in true colour | All | About 3,200 KB; the memory above the 16 KB is a second block |
+| `2` | Right under the screen, as on an ST | TOS refuses to change the mode; a program with its own screen memory still can | About 3,800 KB |
+
+Or type an address. The other machines have one place, under the screen.
+
 ### Stability banners
 
 The cartridge runs two safety checks before relocating its
@@ -289,8 +302,8 @@ the SELECT button or a power-cycle.
 
 - **`Reloc/stack overlap.`** — fired by the m68k-side blob
   installer when the chosen reloc destination would land on
-  or near the live supervisor stack. The blobs occupy the
-  16 KB region `[screen_base − 16 KB, screen_base)`; if the
+  or near the live supervisor stack. The blobs occupy
+  16 KB from the `[R]` address up (`auto`: right under the screen); if the
   TOS supervisor stack is currently inside that range, the
   installer halts in place with the message:
   ```

@@ -175,7 +175,8 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 // [screen_base - 16 KB, screen_base): GEMDRIVE_BLOB ($1400 = 5 KB) is
 // pinned at the bottom of this region, and RUNNER_BLOB ($C00 = 3 KB)
 // is placed above it via runner.s' RUNNER_ABOVE_GEMDRIVE_OFFSET. With
-// 16 KB total the layout is:
+// 16 KB total the layout is (on a Falcon, and with an address from [R], the same
+// from another place: see GEMDRIVE_FALCON_SCREEN_BYTES):
 //
 //   screen_base − 16 KB ($4000)  GEMDRIVE_BLOB  (5 KB)
 //   screen_base − 11 KB ($2C00)  end of GEMDRIVE_BLOB; $400 gap, whose last
@@ -188,6 +189,12 @@ void gemdrive_setWriteStall(uint16_t chunks, uint16_t deciseconds);
 //
 // User-facing label in the setup menu is "auto (screen-16KB)".
 #define GEMDRIVE_DEFAULT_OFFSET_BYTES 0x4000
+
+// A Falcon's TOS gives each mode a screen of its own size, at the top of the ST
+// RAM, and needs the memory under the present one free for it: with the 16 KB
+// there, it refuses every change. So there they go below the largest screen,
+// 768 x 480 in true colour. TOS keeps 256 bytes above it; 4 KB are allowed.
+#define GEMDRIVE_FALCON_SCREEN_BYTES (768 * 480 * 2 + 0x1000)
 
 // Initialize GEMDRIVE module: register the command callback. Must be
 // called after chandler_init() and before the m68k cartridge issues
@@ -238,5 +245,8 @@ typedef struct {
 
 // Fills *out (always) and returns out->checkedIn.
 bool gemdrive_getMachine(gemdrive_machine_t *out);
+
+// Whether the ST that checked in is a Falcon.
+bool gemdrive_isFalcon(void);
 
 #endif  // GEMDRIVE_H

@@ -6,13 +6,15 @@ static SettingsConfigEntry defaultEntries[] = {
     {ACONFIG_PARAM_BOOT_MODE, SETTINGS_TYPE_STRING, "U"},
     // GEMDRIVE — RELOC_ADDR / DEVOPS_MEMTOP "0" = auto
     // (screen_base - 16 KB, computed from the screen_base the m68k
-    // publishes at boot). DEVOPS_MEMTOP is a microfirmware-global
+    // publishes at boot; a Falcon has another place,
+    // GEMDRIVE_UNDER_SCREEN). DEVOPS_MEMTOP is a microfirmware-global
     // setting (any future app feature reserving resident RAM shares
     // it); RELOC_ADDR is GEMDRIVE-specific.
     {ACONFIG_PARAM_GEMDRIVE_ENABLED, SETTINGS_TYPE_BOOL, "true"},
     {ACONFIG_PARAM_GEMDRIVE_FOLDER, SETTINGS_TYPE_STRING, "/devops"},
     {ACONFIG_PARAM_GEMDRIVE_DRIVE, SETTINGS_TYPE_STRING, "C"},
     {ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR, SETTINGS_TYPE_INT, "0"},
+    {ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN, SETTINGS_TYPE_BOOL, "false"},
     {ACONFIG_PARAM_DEVOPS_MEMTOP, SETTINGS_TYPE_INT, "0"},
     {ACONFIG_PARAM_GEMDRIVE_RUNNER, SETTINGS_TYPE_BOOL, "true"},
     // Advanced Runner — default "vbl" ($70 hardware VBL exception

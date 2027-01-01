@@ -1,7 +1,8 @@
 /* The Runner's reports as the RP takes them, driven with the payload the ST
  * sends: the memory report's bank sizes.
- * UNITS: rp/src/runner.c
+ * UNITS: rp/src/gemdrive.c rp/src/runner.c
  */
+#include "gemdrive.c"
 #include "runner.c"
 
 #include "unit.h"
@@ -55,9 +56,41 @@ static void test_banks(void) {
   CHECK_INT(m.bank1_kb, 0);
 }
 
+/* GEMDRIVE's HELLO, which names the machine. */
+static void hello(uint32_t phystop, uint32_t machine) {
+  uint16_t words[8] = {0};
+  words[2] = (uint16_t)phystop;
+  words[3] = (uint16_t)(phystop >> 16);
+  words[6] = (uint16_t)machine;
+  words[7] = (uint16_t)(machine >> 16);
+  TransmissionProtocol protocol;
+  memset(&protocol, 0, sizeof(protocol));
+  protocol.command_id = GEMDRIVE_CMD_HELLO;
+  gemdrive_command_cb(&protocol, words);
+}
+
+/* A TT and a Falcon have no such banks: whatever their register decodes to is
+ * not their RAM. */
+static void test_no_banks(void) {
+  hello(0x00100000u, 0x00030000u); /* a Falcon with 1 MB */
+  runner_meminfo_t m = report(0x00100000u, 128, 128);
+  CHECK_INT(m.phystop, 0x00100000u);
+  CHECK_INT(m.bank0_kb, 0);
+  CHECK_INT(m.bank1_kb, 0);
+  hello(0x00400000u, 0x00020000u); /* a TT with 4 MB */
+  m = report(0x00400000u, 512, 512);
+  CHECK_INT(m.bank0_kb, 0);
+  CHECK_INT(m.bank1_kb, 0);
+  hello(0x00100000u, 0x00010010u); /* a Mega STE has them */
+  m = report(0x00100000u, 512, 512);
+  CHECK_INT(m.bank0_kb, 512);
+  CHECK_INT(m.bank1_kb, 512);
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
   display_setupU8g2(); /* where the answers clear the ST's command */
   test_banks();
+  test_no_banks();
   return UNIT_RESULT();
 }

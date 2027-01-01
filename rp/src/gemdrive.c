@@ -2009,6 +2009,12 @@ void __not_in_flash_func(gemdrive_publishSettings)(void) {
   uint32_t relocOverride = aconfigInt(ACONFIG_PARAM_GEMDRIVE_RELOC_ADDR);
   uint32_t memtopOverride = aconfigInt(ACONFIG_PARAM_DEVOPS_MEMTOP);
   uint32_t defaultReloc = gemdriveScreenmem - GEMDRIVE_DEFAULT_OFFSET_BYTES;
+  // Below 1 MB a program has lowered _phystop, and there is no room for it.
+  if (gemdrive_isFalcon() && gemdrivePhystop >= 0x100000u &&
+      !aconfigBool(ACONFIG_PARAM_GEMDRIVE_UNDER_SCREEN, false)) {
+    defaultReloc = gemdrivePhystop - GEMDRIVE_FALCON_SCREEN_BYTES -
+                   GEMDRIVE_DEFAULT_OFFSET_BYTES;
+  }
   uint32_t effectiveReloc = (relocOverride != 0) ? relocOverride : defaultReloc;
   uint32_t effectiveMemtop =
       (memtopOverride != 0) ? memtopOverride : effectiveReloc;
@@ -2072,6 +2078,10 @@ bool gemdrive_getMachine(gemdrive_machine_t *out) {
     out->tosDate = gemdriveTosDate;
   }
   return true;
+}
+
+bool gemdrive_isFalcon(void) {
+  return gemdriveHelloLanded && (gemdriveMachine >> 16) == 3;
 }
 
 bool __not_in_flash_func(gemdrive_getScreenmem)(uint32_t *out_screenmem) {

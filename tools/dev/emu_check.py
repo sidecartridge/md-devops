@@ -20,6 +20,8 @@ reachable from this computer and checks, in order:
              (--mode g instead presses [G] on the menu: GEMDRIVE installs, TOS
              goes on to the desktop and loads DEVOPS.ACC, the GEMDRIVE
              Runner's accessory, and --run programs go through it)
+  memory     runner meminfo and runner adv meminfo give the RAM of the
+             check-in, and no banks on a Falcon and a TT
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
              (PROG@N: with exit N)
   reset      (with --reset warm|cold) the ST is reset and boots into the
@@ -69,7 +71,7 @@ MACHINES = {  # Hatari machine, TOS image linked in emu/tos/ (emu/README.md)
     "ste": ("ste", "emu/tos/tos162uk.img"),
     "megaste": ("megaste", "emu/tos/tos206uk.img"),
 }
-# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 1 and 14 MB
+# Older TOS, an ST with one bank of 512 KB or 2 MB, a Falcon with 4 and 14 MB
 # and one that starts in ST medium, and a TT, checked on request (--machine
 # st100 / st102 / st512 / st2m / falcon / falcon14 / falconmed / tt), not by "all".
 EXTRA_MACHINES = {
@@ -83,9 +85,9 @@ EXTRA_MACHINES = {
     "tt": ("tt", "emu/tos/tos306uk.img"),
 }
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
-MEMSIZE = {"st512": "0", "st2m": "2", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
+MEMSIZE = {"st512": "0", "st2m": "2", "falcon": "4", "falconmed": "4", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
-RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 1024, "falconmed": 1024, "falcon14": 14336}
+RAM_KB = {"st512": 512, "st2m": 2048, "falcon": 4096, "falconmed": 4096, "falcon14": 14336}
 FIRST_PORT = 8080
 # The family GET /api/v1/system/machine should name for each (Hatari sets
 # the _MCH cookie; TOS 1.00 to 1.04 have no cookie jar, so 0: "st").
@@ -168,6 +170,7 @@ def menu_ink(png: Path) -> tuple:
 SCANCODES = dict(zip("qwertyuiop", range(0x10, 0x1A)))
 SCANCODES.update(zip("asdfghjkl", range(0x1E, 0x27)))
 SCANCODES.update(zip("zxcvbnm", range(0x2C, 0x33)))
+SCANCODES.update({"1": 0x02, "2": 0x03, ".": 0x1C})  # . for Return
 
 
 class Run:
@@ -375,11 +378,13 @@ class Run:
                         f"/devops/AUTO/{name}' (mode=0)", 60))
                 if self.record("accessory", self.wait_log(
                         "Runner: accessory HELLO", 120)):
+                    self.check_memory()
                     self.run_programs()
             return self.reset()
         # With TT RAM on a busy computer it took 109 s.
         if not self.record("runner", self.wait_log("Runner: HELLO", 240)):
             return
+        self.check_memory()
         self.run_programs()
         self.reset()
 
@@ -408,9 +413,30 @@ class Run:
             problems.append(f"ram_kb {got.get('ram_kb')}, expected {RAM_KB[self.machine]}")
         if not got.get("checked_in"):
             problems = ["the ST never checked in"]
+        self.ram_kb = got.get("ram_kb")
         self.record("machine", not problems, "; ".join(problems) or
                     f"{got.get('machine')}, TOS {tos.get('version')} of {tos.get('date')}, "
                     f"country {tos.get('country')}, {'PAL' if tos.get('pal') else 'NTSC'}")
+
+    def check_memory(self):
+        """The Runner's memory report, from its loop and from its interrupt
+        hook, against the check-in: the banks add up to the RAM, and a Falcon
+        and a TT, which have no such banks, have none reported."""
+        banks = EXPECTED_MACHINE[self.machine] not in ("falcon", "tt")
+        problems, said = [], []
+        for words in (["runner", "meminfo"], ["runner", "adv", "meminfo"]):
+            rc, out = self.cli("--json", *words)
+            try:
+                got = json.loads(out)
+            except ValueError:
+                got = {}
+            total = got.get("bank0_kb", -1) + got.get("bank1_kb", 0)
+            said.append(f"phystop {got.get('phystop', 0) >> 10} KB, banks {total} KB")
+            if (rc != 0 or got.get("phystop", 0) >> 10 != self.ram_kb
+                    or got.get("decoded") is not banks
+                    or total != (self.ram_kb if banks else 0)):
+                problems.append(f"{' '.join(words)}: {said[-1] if got else out}")
+        self.record("memory", not problems, "; ".join(problems) or said[0])
 
     def check_menu(self):
         """The ST has checked in: the menu follows the start-up message. Looked
@@ -548,7 +574,7 @@ def main():
                     "(repeatable)")
     ap.add_argument("--menu-keys", metavar="LETTERS",
                     help="with --mode g, keys to press on the menu before [G] "
-                    "(n: the GEMDRIVE Runner off)")
+                    "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
