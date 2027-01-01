@@ -241,7 +241,8 @@ device stays the sign-off.
 
 Three faults only showed with more than one plain run. On a cold start TOS 2, 3 and 4 test the
 memory after the cartridge has run, and TOS 4 erased DevOps's 16 KB on a Falcon: Hatari skips the
-test unless `--mode g --memory-test` is given (`--memory-test key` ends it with a key). A program run again under `[U]` crashed as it
+test unless `--mode g --memory-test` is given (`--memory-test key` ends it with a key;
+`floppy` first runs a boot sector that calls GEMDOS). A program run again under `[U]` crashed as it
 ended: give `--run PROG` three times. Runner commands sent while a program used files damaged them:
 `--run target/atarist/test/io-stress/dist/IOSTRESS.TOS --during "runner adv meminfo"` repeats that
 sidecart command while the program runs (`--run-timeout SECONDS` when that makes it slow).
@@ -253,7 +254,7 @@ Runner's saved return address was found (`b ($3706).l ! ($3706).l :trace :quiet 
 ## Before a merge: `check.sh`
 
 ```bash
-tools/dev/check.sh            # everything below, about half an hour
+tools/dev/check.sh            # everything below, about an hour
 tools/dev/check.sh --quick    # the unit tests only, about a minute
 EMU_CHECK_ONE_BY_ONE=1 tools/dev/check.sh   # one emulator at a time, on a busy computer
 ```

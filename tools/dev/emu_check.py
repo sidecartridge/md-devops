@@ -26,7 +26,8 @@ reachable from this computer and checks, in order:
              (PROG@N: with exit N)
   memory test (with --memory-test, on a machine whose TOS has one) TOS tests
              the memory after the cartridge has started: all the blocks it
-             should (fewer with "key"), and none of DevOps's 16 KB
+             should (fewer with "key"), and none of DevOps's 16 KB; with
+             "floppy", after the boot sector of a disk in A: has called GEMDOS
   reset      (with --reset warm|cold) the ST is reset and boots into the
              firmware again; with --mode g and --run, the first program runs
              again from the desktop
@@ -104,6 +105,19 @@ BLOCK = 128 * 1024
 # After its test TOS 3.06 gives the drives the rest of 80 s, many minutes here: the
 # clock is put at their end, as TOS does itself when it stops waiting.
 DRIVES_WAIT = {"tos306uk": 0xE009C8}
+
+
+def boot_floppy():
+    """A 720 KB disk whose boot sector prints a line with GEMDOS and goes back."""
+    code = bytes.fromhex("487A000E" "3F3C0009" "4E41" "5C8F" "7000" "4E75")
+    sector = (b"\x60\x1c" + bytes(9)
+              + struct.pack("<HBHBHHBHHHH", 512, 2, 1, 2, 112, 1440, 0xF9, 3, 9, 2, 0)
+              + code + b"Boot sector\r\n\0")
+    sector = sector.ljust(510, b"\0")
+    total = sum(struct.unpack(">255H", sector))
+    return (sector + struct.pack(">H", (0x1234 - total) & 0xFFFF)).ljust(1440 * 512, b"\0")
+
+
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon": "4", "falconmed": "4", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
@@ -115,7 +129,9 @@ EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
                     "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
                     "falcon": "falcon", "falcon14": "falcon",
                     "falconmed": "falcon", "tt": "tt", "ttram": "tt"}
-TTRAM = {"ttram": ["--addr24", "off", "--ttram", "16"]}  # Hatari's, in MB
+# Hatari's, in MB. A TT has 32-bit addresses; Hatari's default is 24.
+TTRAM = {"tt": ["--addr24", "off", "--ttram", "0"],
+         "ttram": ["--addr24", "off", "--ttram", "16"]}
 
 
 def tos_header(image: Path) -> dict:
@@ -228,8 +244,10 @@ class Run:
         if extra:
             cmd += ["--"] + list(extra)
         # Its own process group: Hatari ignores SIGTERM, and killing mdfw
-        # alone would leave it running and holding its port.
-        return subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+        # alone would leave it running and holding its port. No stdin: its
+        # debugger would wait there after a breakpoint.
+        return subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
     def stop(self, proc, wait=15):
@@ -388,6 +406,9 @@ class Run:
                     # [N] turned the GEMDRIVE Runner off: its accessory is
                     # removed from the card and never starts.
                     time.sleep(10)
+                    if self.args.memory_test:
+                        self.wait_log("DESKTOP.INF", 300)
+                        self.check_memory_test()
                     gone = not (self.sd / "devops" / "DEVOPS.ACC").exists()
                     quiet = "accessory HELLO" not in self.log.read_text(errors="replace")
                     self.record("runner off", gone and quiet,
@@ -488,7 +509,14 @@ class Run:
             (self.work / "waited.ini").write_text("w $4ba 0 0 $3e $80\n")
             with start.open("a") as more:
                 more.write(f"b pc = ${wait:x} :once :quiet :file {self.work}/waited.ini\n")
-        return ["--fast-boot", "off", "--parse", str(start)]
+        options = ["--fast-boot", "off", "--parse", str(start)]
+        if self.args.memory_test == "floppy":
+            (self.work / "boot.st").write_bytes(boot_floppy())
+            (self.work / "floppy.ini").write_text("echo BOOT-SECTOR-RUNS\\n\n")
+            with start.open("a") as more:  # TOS loads it at _dskbufp
+                more.write(f"b pc = ($4c6).l :once :quiet :file {self.work}/floppy.ini\n")
+            options += ["--disk-a", str(self.work / "boot.st")]
+        return options
 
     def memory_blocks(self):
         return [int(n) for n in re.findall(r"^= .*?#(\d+) \(dec\)",
@@ -505,11 +533,17 @@ class Run:
         if self.machine.startswith("falcon"):  # [G] raises _membot there
             first = -(-(zone + ZONE) // BLOCK) * BLOCK
             end = int(re.search(r"screen_base=0x([0-9A-F]+)", log).group(1), 16)
-        whole = max(0, end // BLOCK - first // BLOCK)
-        ran = len(blocks) < whole if self.args.memory_test == "key" else len(blocks) == whole
+        whole = list(range(first, end // BLOCK * BLOCK, BLOCK))
+        if self.args.memory_test == "key":
+            ran = 0 < len(blocks) < len(whole) and blocks == whole[:len(blocks)]
+        else:
+            ran = blocks == whole
+        if self.args.memory_test == "floppy":
+            self.record("boot sector", 0 < log.find("BOOT-SECTOR-RUNS")
+                        < log.find("MEMORY-TEST-STARTS"))
         self.record("memory test", bool(found) and "MEMORY-TEST-STARTS" in log
                     and ran and not hit,
-                    f"{len(blocks)} of {whole} blocks" + (f", ${min(blocks):X} to "
+                    f"{len(blocks)} of {len(whole)} blocks" + (f", ${min(blocks):X} to "
                     f"${max(blocks) + BLOCK - 1:X}" if blocks else "")
                     + f", DevOps at ${zone:X}" + (": written" if hit else ""))
 
@@ -657,9 +691,9 @@ def main():
                     "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
-    ap.add_argument("--memory-test", nargs="?", const="full", choices=["full", "key"],
+    ap.add_argument("--memory-test", nargs="?", const="full", choices=["full", "key", "floppy"],
                     help="with --mode g: let TOS test the memory (TOS 2, 3 and 4), to its "
-                    "end or until a key")
+                    "end, until a key, or after a boot sector that calls GEMDOS")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
     ap.add_argument("--keep", type=int, default=0, metavar="SECONDS",
                     help="keep each run up this long after its checks")

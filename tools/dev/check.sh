@@ -12,14 +12,16 @@
 #                              on TOS 1.00 and 1.02; the first three and
 #                              SCRMODE on a Falcon, SCRMODE, NOFLAG and LOADTEST
 #                              on one with a VGA monitor, the first two on a TT; the menu of a
-#                              Falcon that starts in ST medium; the RAM of an
+#                              Falcon that starts in ST medium; [G] with TOS
+#                              testing the memory on a Falcon, a Mega STE and
+#                              a TT; the RAM of an
 #                              ST with 512 KB and 2 MB;
 #                              LOADTEST on a TT with TT RAM;
 #                              IOSTRESS with a Runner command repeated beside it;
 #                              every byte value on the debug channel (DBGBYTES)
 #
 # 3 rebuilds the cartridge and the test programs first (stcmd, so Docker), and
-# needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about half an
+# needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about an
 # hour; 1 and 2 take about a minute. Like every build of the cartridge, it
 # leaves rp/src/include/target_firmware.h with a new build time in it.
 #
@@ -118,6 +120,15 @@ if [ "$quick" -eq 0 ]; then
   step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0"
   step "Falcon under [G], the memory test ended by a key" \
     emu --machine falcon --mode g --memory-test key --run "$L@0"
+  # A boot sector runs between the cartridge and the test.
+  step "Falcon under [G], a boot sector before the memory test" \
+    emu --machine falcon --mode g --memory-test floppy --run "$L@0"
+  step "Falcon under [G], no GEMDRIVE Runner, TOS testing the memory" \
+    emu --machine falcon --mode g --menu-keys n --memory-test
+  step "Falcon with 14 MB under [G], TOS testing the memory" \
+    emu --machine falcon14 --mode g --memory-test --run "$L@0"
+  EMU_CHECK_HATARI_ARGS="--monitor vga" step "Falcon on a VGA monitor under [G], TOS testing the memory" \
+    emu --machine falcon --mode g --memory-test --run "$L@0" --run "$S@0"
   step "Mega STE under [G], TOS testing the memory" \
     emu --machine megaste --mode g --memory-test --run "$L@0"
   # [R] with 2: as before the choice was there, and TOS refuses to change the
@@ -131,6 +142,8 @@ if [ "$quick" -eq 0 ]; then
   step "TT under [G], TOS testing the memory" \
     emu --machine tt --mode g --memory-test --run "$L@0" --run "$G@0"
   step "TT with TT RAM" emu --machine ttram --run "$L@0"
+  step "TT with TT RAM under [G], TOS testing the memory" \
+    emu --machine ttram --mode g --memory-test --run "$L@0"
   step "IOSTRESS beside a Runner command" \
     emu --machine all --run "$I@0" --during "runner adv meminfo" \
         --run-timeout 500 --timeout 1000
