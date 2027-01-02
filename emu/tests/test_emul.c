@@ -1,10 +1,18 @@
 /* The menu's check of an address typed by the user, and what the firmware
  * remembers of the Runner: the memory snapshot and whether it is restarting.
- * And where the 16 KB go, on a Falcon and on the others.
+ * And where the 16 KB go, on a Falcon and on the others. And the way out of the
+ * menu, which resets the ST.
  * UNITS: rp/src/gemdrive.c rp/src/emul.c
  */
+#include <unistd.h>
+
+#include "chandler.h"
 #include "gemdrive.c"
+/* Each time emul.c looks for a command, the ST has had its turn first. */
+static void st_turn(void);
+#define chandler_loop() (st_turn(), chandler_loop())
 #include "emul.c"
+#undef chandler_loop
 
 #include "unit.h"
 
@@ -390,8 +398,78 @@ static void test_question_at_check_in(void) {
   }
 }
 
+static uint32_t window_long(uint32_t offset) { /* as the ST reads it */
+  const uint16_t *w = (const uint16_t *)((uintptr_t)&__rom_in_ram_start__ + offset);
+  return ((uint32_t)w[0] << 16) | w[1];
+}
+
+/* The ST at the other end: a turn is 1 ms of the emulated clock. In the 200th it
+ * sends the key G, once, and notes what the sentinel holds and when the answer
+ * comes. */
+static bool stOn;
+static uint64_t stNow;
+static uint32_t stMs, stToken, keySentinel, keyAnswerMs;
+static int keyActed;
+
+static void st_reads(uint16_t word) {
+  emumd_plugin_v1()->rom3_read(word ^ CHANDLER_ADDRESS_HIGH_BIT, stNow);
+}
+
+static void st_turn(void) {
+  if (!stOn) return;
+  stMs++;
+  stNow += 1000;
+  emumd_plugin_v1()->rom4_read(CHANDLER_CMD_SENTINEL_OFFSET, stNow);
+  if (stMs == 200) {
+    const uint16_t words[] = {APP_TERMINAL_KEYSTROKE, 8, (uint16_t)stToken,
+                              (uint16_t)(stToken >> 16), 'g', 0x22};
+    uint16_t sum = 0;
+    keySentinel = window_long(CHANDLER_CMD_SENTINEL_OFFSET);
+    st_reads(PROTOCOL_HEADER);
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+      st_reads(words[i]);
+      sum = (uint16_t)(sum + words[i]);
+    }
+    st_reads(sum);
+  } else if (stMs > 200 && keyAnswerMs == 0 &&
+             window_long(CHANDLER_RANDOM_TOKEN_OFFSET) == stToken) {
+    keyAnswerMs = stMs - 200;
+  }
+}
+
+static void key_acted(const char *arg) {
+  (void)arg;
+  keyActed++;
+}
+
+/* The ST reads the reset command once per pass of its menu loop, and not while
+ * a key it sent waits for its answer: the command is held, and the key gets
+ * its answer and starts nothing. */
+static void test_reset_computer(void) {
+  static const Command keys[] = {{"g", key_acted}};
+  chandler_init();
+  chandler_addCB(term_command_cb);
+  term_setCommands(keys, 1);
+  term_setCommandLevel(TERM_COMMAND_LEVEL_SINGLE_KEY);
+  key('g');
+  CHECK_INT(keyActed, 1); /* so 0 below means something */
+  keyActed = 0;
+  stToken = window_long(CHANDLER_RANDOM_TOKEN_SEED_OFFSET);
+  stNow = mdfw_time_us();
+  stOn = true;
+  const uint64_t start = mdfw_time_us();
+  emul_resetComputer();
+  stOn = false;
+  CHECK(mdfw_time_us() - start >= 500 * 1000);
+  CHECK_INT(window_long(CHANDLER_CMD_SENTINEL_OFFSET), DISPLAY_COMMAND_RESET);
+  CHECK_INT(keySentinel, DISPLAY_COMMAND_RESET);
+  CHECK_INT(keyAnswerMs, 1);
+  CHECK_INT(keyActed, 0);
+}
+
 int main(int argc, char **argv) {
   unit_power_on(argc, argv);
+  alarm(60); /* a wait that no longer serves the ST would never end */
   test_address();
   test_meminfo();
   test_adv_keeps_command();
@@ -407,5 +485,6 @@ int main(int argc, char **argv) {
   test_back_to_menu();
   test_countdown_halted();
   test_question_at_check_in();
+  test_reset_computer();
   return UNIT_RESULT();
 }
