@@ -126,7 +126,7 @@ ST's keyboard:
 | --- | --- |
 | Held while the ST is switched on | **Booster.** The Pico goes straight to the Booster app instead of starting DevOps, the same as `[X]` in the setup menu, and works even when DevOps cannot reach its menu. |
 | Short tap (< 10 s) | **Soft reset** of the Pico. The cartridge boots back into the setup menu. The ST's TOS state is unaffected, but on the next ST cold reset the firmware re-handshakes from scratch. |
-| Long press (≥ 10 s, hold steady) | **Factory reset.** The Pico erases its flash-stored aconfig (drive letter, reloc address, hook vector, etc.) and reboots. Use this if a setting got the device into a state where the menu won't come up — power-cycle the ST afterwards so it sees the cleared cartridge. |
+| Long press (≥ 10 s, hold steady) | **Factory reset of the whole Multi-device**, not only of DevOps. The Pico restarts in the Booster, which erases its own settings (Wi-Fi included) and every app's, and begins its first-time setup. Use this if a setting got the device into a state where the menu won't come up — power-cycle the ST afterwards so it sees the cleared cartridge. |
 
 The button is the canonical recovery path for any banner the
 firmware shows on the ST screen (e.g. the `Reloc/stack
@@ -313,7 +313,8 @@ the SELECT button or a power-cycle.
   ```
   Recovery: hit SELECT (Pico reboots into the menu),
   bump `[R]` to a higher address, reboot. If you can't reach
-  the menu — long-press SELECT for ≥ 10 s to factory-reset.
+  the menu — long-press SELECT for ≥ 10 s to factory-reset
+  (this clears the Wi-Fi settings too).
 
 - **`Phystop : 0xXXXXXX (!)`** in the setup menu's GEMDRIVE
   block — fired when TOS' `_phystop` (`$42E`) disagrees with
