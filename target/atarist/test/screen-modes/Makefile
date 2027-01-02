@@ -21,21 +21,25 @@ LINKFLAGS = -s -L$(LIBCMINI) -lcmini -lgcc
 
 # 8.3 short name — Atari ST / GEMDOS rejects long filenames.
 BIN = SCRMODE.TOS
+BIN_LEAVE = LEAVEMOD.TOS
 SRC = scrmode.c
 DIST_DIR = ./dist
 
 .PHONY: all release clean
 
-all: clean $(DIST_DIR)/$(BIN)
+all: clean $(DIST_DIR)/$(BIN) $(DIST_DIR)/$(BIN_LEAVE)
 
 release: all
 
-$(DIST_DIR)/$(BIN):
+# The same source, ending in another mode.
+$(DIST_DIR)/$(BIN_LEAVE): CFLAGS += -DLEAVE
+
+$(DIST_DIR)/%.TOS:
 	mkdir -p $(DIST_DIR)
-	$(CC) $(CFLAGS) $(SRC) -o $(DIST_DIR)/$(BIN) $(LINKFLAGS)
+	$(CC) $(CFLAGS) $(SRC) -o $@ $(LINKFLAGS)
 	# Padded to an even length, as the other test programs.
-	[ $$(( $$(wc -c < $(DIST_DIR)/$(BIN)) % 2 )) -eq 0 ] || printf '\000' >> $(DIST_DIR)/$(BIN)
-	@echo "$(BIN) size: `wc -c < $(DIST_DIR)/$(BIN)` bytes"
+	[ $$(( $$(wc -c < $@) % 2 )) -eq 0 ] || printf '\000' >> $@
+	@echo "$(@F) size: `wc -c < $@` bytes"
 
 clean:
 	rm -rf $(DIST_DIR)

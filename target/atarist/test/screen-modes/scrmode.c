@@ -82,6 +82,27 @@ int main(void) {
     return 99;
   }
   start = VSETMODE(-1);
+#ifdef LEAVE
+  {
+    /* A program that ends in another mode: DEVOPS.ACC puts the desktop's back.
+     * When TOS refuses the mode, as with [R] at 2, on a screen of its own,
+     * which goes back to TOS when the program ends. */
+    const short mode = (start & ~PAL) == 0x0A ? 0x02 : 0x2A;
+    long own = 0;
+    SET_SCREEN(mode);
+    Vsync();
+    if (VSETMODE(-1) == start && (own = Malloc(65536L)) > 0) {
+      VSETMODE(mode);
+      Setscreen(own, own, -1);
+      Vsync();
+    }
+    hex("LEAVEMOD: was ", (unsigned short)start);
+    hex(", now ", (unsigned short)VSETMODE(-1));
+    hex(own ? ", own screen at " : ", screen at ", (unsigned long)Physbase());
+    out("\n");
+    return VSETMODE(-1) == start ? 1 : 0;
+  }
+#endif
   for (i = 0; i < count; i++) {
     int set, file;
     SET_SCREEN(modes[i]);

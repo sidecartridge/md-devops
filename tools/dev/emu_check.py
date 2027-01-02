@@ -24,6 +24,10 @@ reachable from this computer and checks, in order:
              check-in, and no banks on a Falcon and a TT
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
              (PROG@N: with exit N)
+  menu bar   (with --mode g and --run) the top of the desktop is as it was
+             before the programs (bar-before.png, bar-after.png), the screen is
+             at the same address, and with
+             --desktop it started in the mode asked for
   memory test (with --memory-test, on a machine whose TOS has one) TOS tests
              the memory after the cartridge has started: all the blocks it
              should (fewer with "key"), and none of DevOps's 16 KB; with
@@ -157,10 +161,9 @@ def nvram(mode: int) -> bytes:
     return bytes(data)
 
 
-def menu_ink(png: Path) -> tuple:
-    """Of a screenshot without Hatari's status bar: how far down the lowest row
-    with black and white in it is, and how many of the black runs in such rows
-    are an odd number of pixels long, both from 0 to 1."""
+def png_rows(png: Path) -> list:
+    """The rows of a screenshot without Hatari's status bar, each a list of
+    pixels of three bytes."""
     data, pos, idat, plte = png.read_bytes(), 8, b"", b""
     while pos < len(data):
         size, kind = struct.unpack_from(">I4s", data, pos)
@@ -175,11 +178,9 @@ def menu_ink(png: Path) -> tuple:
     if depth != 8 or colour not in (2, 3, 6):
         raise ValueError(f"PNG depth {depth}, colour type {colour}")
     bpp = {2: 3, 3: 1, 6: 4}[colour]
-    raw, stride, lowest = zlib.decompress(idat), width * bpp, 0
-    runs = odd = 0
-    bottom = height - 40  # the status bar
+    raw, stride, rows = zlib.decompress(idat), width * bpp, []
     prev = bytearray(stride)
-    for y in range(bottom):
+    for y in range(height - 40):  # the status bar
         at = y * (stride + 1)
         how, row = raw[at], bytearray(raw[at + 1:at + 1 + stride])
         for i in range(stride if how else 0):
@@ -193,6 +194,16 @@ def menu_ink(png: Path) -> tuple:
         line = [bytes(row[i:i + bpp][:3]) for i in range(0, stride, bpp)]
         if colour == 3:
             line = [plte[3 * p[0]:3 * p[0] + 3] for p in line]
+        rows.append(line)
+    return rows
+
+
+def menu_ink(png: Path) -> tuple:
+    """Of a screenshot: how far down the lowest row with black and white in it
+    is, and how many of the black runs in such rows are an odd number of pixels
+    long, both from 0 to 1."""
+    rows, lowest, runs, odd = png_rows(png), 0, 0, 0
+    for y, line in enumerate(rows):
         pixels = set(line)
         if b"\0\0\0" in pixels and any(min(p) > 200 for p in pixels):
             lowest = y
@@ -200,7 +211,7 @@ def menu_ink(png: Path) -> tuple:
                        in itertools.groupby(line, lambda p: p == b"\0\0\0") if black]
             runs += len(lengths)
             odd += sum(n % 2 for n in lengths)
-    return lowest / bottom, odd / max(runs, 1)
+    return lowest / len(rows), odd / max(runs, 1)
 
 
 # ST keyboard scancodes of the letters, for keys on the setup menu.
@@ -334,10 +345,14 @@ class Run:
                 self.flash.read_bytes(), {"BOOT_MODE": "G"}))
         for prog, _ in self.programs():
             shutil.copy(prog, self.sd / "devops" / Path(prog).name)
+        if self.args.exec:
+            shutil.copy(self.args.exec, self.sd / "devops" / Path(self.args.exec).name)
         for prog in self.args.auto or []:
             (self.sd / "devops" / "AUTO").mkdir(exist_ok=True)
             # TOS runs only *.PRG from the AUTO folder.
             shutil.copy(prog, self.sd / "devops" / "AUTO" / (Path(prog).stem + ".PRG"))
+        if self.args.desktop:
+            self.start_desktop_in(self.args.desktop)
         if "n" in (self.args.menu_keys or ""):
             # An accessory from an earlier boot, for [N] to remove.
             shutil.copy(ROOT / "target/atarist/dist/DEVOPS.ACC", self.sd / "devops")
@@ -566,6 +581,73 @@ class Run:
         self.record("menu", depth > 0.6 and odd < 0.1, f"down to {depth:.0%} of the screen"
                     + (f", {odd:.0%} of it in narrow pixels" if odd >= 0.1 else ""))
 
+    def start_desktop_in(self, mode):
+        """TOS's own desktop settings on the card with another screen mode, the
+        last two bytes of the #E line, as Save Desktop writes it."""
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        rom = (ROOT / tos).read_bytes()
+        at = rom.index(b"#a000000")
+        line = f"18 03 00 06 {mode >> 8:02X} {mode & 0xFF:02X}"
+        inf, found = re.subn(rb"#E( [0-9A-F]{2})+", b"#E " + line.encode(),
+                     rom[at:rom.index(b"\0", at)], count=1)
+        if not found:
+            raise ValueError("no #E line in TOS's desktop settings")
+        (self.sd / "devops" / "NEWDESK.INF").write_bytes(inf)
+
+    def registers(self, *names):
+        """Words of the video hardware, by the last four digits of their address."""
+        before = len(self.log.read_text(errors="replace"))
+        for name in names:
+            self.hatari(f"hatari-debug m w $ff{name} 1")
+            time.sleep(1)
+        log = self.log.read_text(errors="replace")[before:]
+        return [int(v, 16) for name in names
+                for v in re.findall(rf"FF{name}: ([0-9a-f]{{4}})", log, re.I)[-1:]]
+
+    def check_desktop(self, mode):
+        """The desktop is in the mode asked for: the words of a row and whether
+        the lines are doubled, as the VIDEL has them in $FF8210 and $FF82C2
+        (bit 1, interlace; on a VGA monitor bit 0, each line twice)."""
+        across = (640 if mode & 8 else 320) * (1.2 if mode & 0x40 else 1)
+        want = [int(across * (1 << (mode & 7)) / 16), bool(mode & 0x100)]
+        got = self.registers("8210", "82C2")
+        ok = len(got) == 2 and [got[0], bool(got[1] & (1 if mode & 0x10 else 2))] == want
+        self.record("desktop mode", ok, f"$FF8210, $FF82C2: {' '.join(f'{v:04x}' for v in got)}; "
+                    f"asked for {mode:X}")
+
+    def desktop_shot(self, name):
+        """A screenshot once two in a row are the same: the desktop draws itself
+        after the accessory has started, later on a busy computer."""
+        last = None
+        for _ in range(15):
+            time.sleep(1.5)
+            self.hatari("hatari-shortcut screenshot")
+            time.sleep(1.5)
+            shots = sorted(self.work.glob("grab*.png"))
+            if not shots:
+                continue
+            shot = shots[-1].rename(self.work / name)
+            if shot.read_bytes() == last:
+                return shot
+            last = shot.read_bytes()
+        return None
+
+    def check_menu_bar(self, before, address):
+        """The accessory puts back the desktop's menu bar, which a program's
+        text was written over: the top of the screen is as it was, and the
+        screen is where it was, not in memory the program has given back."""
+        after = self.desktop_shot("bar-after.png")
+        if not before or not after:
+            return self.record("menu bar", False, "no screenshot")
+        old, new = png_rows(before), png_rows(after)
+        rows = [y for y in range(len(old) // 4) if old[y] != new[y]]
+        self.record("menu bar", len(old) == len(new) and not rows,
+                    f"rows {rows[0]} to {rows[-1]} differ" if rows else "")
+        now = self.registers("8200", "8202")
+        self.record("screen address", len(now) == 2 and now == address, " ".join(
+            f"${v[0] & 255:02X}{v[1] & 255:02X}00" if len(v) == 2 else "unknown"
+            for v in (address, now)))
+
     def odd_cookie_jar(self):
         """A TOS before 1.06 has no cookie jar and keeps the pointer through a
         reset: an odd one a program left crashed the next boot."""
@@ -607,6 +689,12 @@ class Run:
 
     def run_programs(self, programs=None, first=1):
         self.odd_cookie_jar()
+        bar = None
+        if self.args.mode == "g" and self.programs():
+            bar = self.desktop_shot("bar-before.png")
+            address = self.registers("8200", "8202")
+            if self.args.desktop:
+                self.check_desktop(self.args.desktop)
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
         try:
@@ -639,6 +727,22 @@ class Run:
             time.sleep(1)
             reader.terminate()
             reader.wait()
+        if self.args.mode == "g" and self.programs() and self.passed:
+            if self.args.exec:
+                self.load_and_exec(Path(self.args.exec).name)
+            self.check_menu_bar(bar, address)
+
+    def load_and_exec(self, name):
+        """In steps: the loaded program holds nearly all the free memory when
+        the accessory keeps the menu bar."""
+        for step, done in ((("load", name), "LOAD done"), (("exec",), "EXEC done"),
+                           (("unload",), "UNLOAD done")):
+            before = self.log.read_text(errors="replace").count(done)
+            rc, out = self.cli("runner", *step)
+            ok = rc == 0 and self.wait_log(done, self.args.run_timeout, before + 1)
+            self.record(" ".join(step), ok, "" if ok else out)
+            if not ok:
+                break
 
     def start_during(self):
         """--during: that sidecart command, over and over, while a program
@@ -699,6 +803,13 @@ def main():
     ap.add_argument("--menu-keys", metavar="LETTERS",
                     help="with --mode g, keys to press on the menu before [G] "
                     "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
+    ap.add_argument("--desktop", type=lambda s: int(s, 16), metavar="MODE",
+                    help="with --mode g and --run on a Falcon: the desktop starts in this "
+                    "VsetMode mode, in hexadecimal (2A: 640 x 200, 16 colours; 6C: 768 wide, "
+                    "true colour)")
+    ap.add_argument("--exec", metavar="PROG",
+                    help="with --mode g and --run: after them, runner load, exec and unload "
+                    "this program")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
     ap.add_argument("--memory-test", nargs="?", const="full", choices=["full", "key", "floppy"],
@@ -710,6 +821,10 @@ def main():
     ap.add_argument("--timeout", type=int, default=600,
                     help="stop each Hatari after this long (seconds)")
     args = ap.parse_args()
+    if (args.desktop or args.exec) and not (args.mode == "g" and args.run):
+        ap.error("--desktop and --exec need --mode g and --run")
+    if args.desktop and not args.machine.startswith("falcon"):
+        ap.error("--desktop is for a Falcon")
     if args.memory_test:
         known = [m for m, (_, tos) in {**MACHINES, **EXTRA_MACHINES}.items()
                  if Path(tos).stem in MEMORY_TEST]

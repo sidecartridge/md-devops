@@ -18,7 +18,10 @@
 #                              ST with 512 KB and 2 MB;
 #                              LOADTEST on a TT with TT RAM;
 #                              IOSTRESS with a Runner command repeated beside it;
-#                              every byte value on the debug channel (DBGBYTES)
+#                              every byte value on the debug channel (DBGBYTES);
+#                              the menu bar of a Falcon's wide desktops, also
+#                              after LEAVEMOD and after HELLODBG in steps
+#                              (runner load, exec)
 #
 # 3 rebuilds the cartridge and the test programs first (stcmd, so Docker), and
 # needs EmuMD's Hatari (tools/dev/build_hatari_fork.sh). It takes about an
@@ -78,7 +81,7 @@ step "CLI unit tests" python3 -m unittest -q cli/test_sidecart.py
 if [ "$quick" -eq 0 ]; then
   # First, so the firmware the next steps build carries this cartridge.
   step "cartridge" bash -c 'cd target/atarist && ./build.sh "$(pwd)" release'
-  for t in gemdos-io gemdos-more loader io-stress conterm hold-open debug-bytes mste-speed screen-modes no-flag; do
+  for t in hello-debug gemdos-io gemdos-more loader io-stress conterm hold-open debug-bytes mste-speed screen-modes no-flag; do
     step "test program: $t" "target/atarist/test/$t/build.sh"
   done
 fi
@@ -95,6 +98,8 @@ if [ "$quick" -eq 0 ]; then
   I=target/atarist/test/io-stress/dist/IOSTRESS.TOS
   C=target/atarist/test/conterm/dist/CONTERM.TOS
   S=target/atarist/test/screen-modes/dist/SCRMODE.TOS
+  V=target/atarist/test/screen-modes/dist/LEAVEMOD.TOS
+  H=target/atarist/test/hello-debug/dist/HELLODBG.TOS
   N=target/atarist/test/no-flag/dist/NOFLAG.TOS
   # Each program more than once: some faults need a second or third launch.
   step "ST, STE, Mega STE under [U]" \
@@ -117,7 +122,12 @@ if [ "$quick" -eq 0 ]; then
   # skips that unless asked.
   step "Falcon under [G], TOS testing the memory" \
     emu --machine falcon --mode g --memory-test --run "$L@0" --run "$G@0" --run "$C@0" --run "$S@0" --reset warm
-  step "Falcon under [G]" emu --machine falcon --mode g --run "$L@0"
+  # The accessory puts the menu bar back after a program: here on a desktop 640
+  # wide, below (14 MB) on the widest, in true colour, after a program that ends
+  # in another mode, and with the 16 KB under the screen, where a program that
+  # is loaded first leaves no memory for it.
+  step "Falcon under [G], a desktop 640 wide" \
+    emu --machine falcon --mode g --desktop 2A --run "$L@0" --exec "$H"
   step "Falcon under [G], the memory test ended by a key" \
     emu --machine falcon --mode g --memory-test key --run "$L@0"
   # A boot sector runs between the cartridge and the test.
@@ -126,7 +136,7 @@ if [ "$quick" -eq 0 ]; then
   step "Falcon under [G], no GEMDRIVE Runner, TOS testing the memory" \
     emu --machine falcon --mode g --menu-keys n --memory-test
   step "Falcon with 14 MB under [G], TOS testing the memory" \
-    emu --machine falcon14 --mode g --memory-test --run "$L@0"
+    emu --machine falcon14 --mode g --desktop 6C --memory-test --run "$L@0" --run "$V@0"
   EMU_CHECK_HATARI_ARGS="--monitor vga" step "Falcon on a VGA monitor under [G], TOS testing the memory" \
     emu --machine falcon --mode g --memory-test --run "$L@0" --run "$S@0"
   step "Mega STE under [G], TOS testing the memory" \
@@ -137,7 +147,8 @@ if [ "$quick" -eq 0 ]; then
     emu --machine falcon --mode g --menu-keys r2. --run "$S@50" --run "$L@0" --run "$G@0"
   step "TT under [U]" emu --machine tt --run "$L@0" --run "$G@0"
   step "Falcon with the 16 KB under the screen, TOS testing the memory" \
-    emu --machine falcon --mode g --menu-keys r2. --memory-test --run "$L@0"
+    emu --machine falcon --mode g --menu-keys r2. --memory-test --desktop 12A \
+      --run "$L@0" --run "$V@0" --exec "$H"
   step "TT under [G]" emu --machine tt --mode g --run "$L@0"
   step "TT under [G], TOS testing the memory" \
     emu --machine tt --mode g --memory-test --run "$L@0" --run "$G@0"
