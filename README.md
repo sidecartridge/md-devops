@@ -1393,18 +1393,20 @@ DevOps is written by Diego Parrilla ([SidecarTridge](https://sidecartridge.com))
   Runner and its desk accessory `DEVOPS.ACC`, the rom4 area, the boot countdown
   that remembers your choice, SELECT at power-on to the Booster, the Mega STE's
   cache handling, the AUTO folder from GEMDRIVE, `QUESTION.TOS` and `ROM4CHK.TOS`,
-  and many GEMDRIVE fixes (v1.2.0, #20). He also wrote
+  and many GEMDRIVE fixes (v1.2.0, #20), and the setup menu that a Falcon and a
+  TT can show (v1.2.2, from his change for the app template). He also wrote
   [EmuMD](https://github.com/neilrackett/emumd) and its
   [Hatari fork](https://github.com/neilrackett/hatari), on which DevOps's
   emulator checks and unit tests run.
 - **theimann** ([@theimann](https://github.com/theimann)): found and diagnosed
   GEMDRIVE's `Fseek` (#19), odd-sized read (#21) and long read (#22) bugs, found
-  and measured the debug bytes changed by a Mega STE's cache (#55), and reported
-  the 4 MB limit on uploads (#56).
+  and measured the bytes changed on the way to the cartridge by a Mega STE's
+  cache and by a Falcon's 68030 (#55), and reported the 4 MB limit on uploads
+  (#56).
 - **darrenbirks** ([@darrenbirks](https://github.com/darrenbirks)): reported the
   wrong amount of memory on an ST with 512 KB (#57).
-- **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed them on an STE
-  with TOS 1.62.
+- **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed theimann's three
+  GEMDRIVE bugs on an STE with TOS 1.62.
 
 DevOps is built on:
 
