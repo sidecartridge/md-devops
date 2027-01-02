@@ -55,6 +55,10 @@
 // blocking connect loop stands in for this loop while it runs.
 #define SLEEP_LOOP_MS 10
 
+// How long the reset command is held. The ST reads the sentinel once per pass of
+// its menu loop, which draws the whole screen: several frames on an 8 MHz ST.
+#define SENTINEL_HOLD_MS 500
+
 enum {
   APP_MODE_SETUP = 255  // Setup
 };
@@ -653,6 +657,23 @@ static void emul_pollTick(void) {
   term_loop();
 }
 
+// Keep answering the ST for ms milliseconds.
+static void emul_serviceFor(uint32_t ms) {
+  absolute_time_t until = make_timeout_time_ms(ms);
+  while (absolute_time_diff_us(get_absolute_time(), until) > 0) {
+    chandler_loop();
+  }
+}
+
+// Reset the computer on the way out of the menu. A key pressed meanwhile is
+// answered, not acted on: without its answer the ST would go on sending it,
+// and not see the command.
+static void emul_resetComputer(void) {
+  emul_serviceFor(SLEEP_LOOP_MS);
+  SEND_COMMAND_TO_DISPLAY(DISPLAY_COMMAND_RESET);
+  emul_serviceFor(SENTINEL_HOLD_MS);
+}
+
 // Should we reset the device, or jump to the booster app?
 // By default, we reset the device.
 static bool resetDeviceAtBoot = true;
@@ -752,6 +773,20 @@ static void drawHaltedInfoLine(void) {
       : launchNeedsStReset
           ? "Reset the Atari ST first: no HELLO since RP boot."
           : "Countdown stopped. Press [G], [U] or [X] to continue.");
+}
+
+// When haltCountdown flips false → true repaint the bottom strip
+// once with the "Countdown stopped" message — otherwise the strip
+// would freeze on whatever counter value it last drew, since
+// showCounter is only called while the countdown runs. A question on
+// the screen keeps its last row: the menu draws the line on its return.
+static void showCountdownHalted(void) {
+  static bool lastHaltState = false;
+  if (haltCountdown && !lastHaltState && menuScreenActive) {
+    drawHaltedInfoLine();
+    display_refresh();
+  }
+  lastHaltState = haltCountdown;
 }
 
 // Save the app settings and report a failure on the menu. The countdown stops
@@ -2519,16 +2554,7 @@ void emul_start() {
       haltCountdown = true;
     }
 
-    // When haltCountdown flips false → true repaint the bottom strip
-    // once with the "Countdown stopped" message — otherwise the strip
-    // would freeze on whatever counter value it last drew, since
-    // showCounter is only called inside the decrement branch below.
-    static bool lastHaltState = false;
-    if (haltCountdown && !lastHaltState) {
-      drawHaltedInfoLine();
-      display_refresh();
-    }
-    lastHaltState = haltCountdown;
+    showCountdownHalted();
 
     if (!haltCountdown && menuScreenActive) {
       absolute_time_t now = get_absolute_time();
@@ -2567,10 +2593,7 @@ void emul_start() {
   // Ok, so we are done with the setup but we want to reset the computer to
   // reboot in the same microfirmware app or start the booster app
 
-  sleep_ms(SLEEP_LOOP_MS);
-  // We must reset the computer
-  SEND_COMMAND_TO_DISPLAY(DISPLAY_COMMAND_RESET);
-  sleep_ms(SLEEP_LOOP_MS);
+  emul_resetComputer();
   if (getResetDevice()) {
     // Reset the device
     reset_device();

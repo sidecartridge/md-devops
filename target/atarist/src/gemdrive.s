@@ -62,6 +62,14 @@ GD_CALLER_SP		equ 54			; and above that, the caller's stack pointer
 _bootdev		equ $446
 _nflops			equ $4A6
 _longframe		equ $59E
+membot			equ $432
+MCH_FALCON		equ 3			; the high word of a Falcon's _MCH cookie
+; A page TOS calls at each reset, before it starts the hard disks: on a 512-byte
+; boundary, the magic, its own address, the code, and a sum of all its words.
+RESIDENT_MAGIC		equ $12123456
+RESIDENT_SUM		equ $5678
+RESIDENT_SIZE		equ 512
+GD_BLOB_SIZE		equ $1400		; GEMDRIVE_BLOB_SIZE in main.s; $400 free after it
 
 ; --- GEMDRIVE wire format (kept identical to md-drives-emulator) ---
 APP_GEMDRVEMUL		equ $0400
@@ -139,6 +147,7 @@ BUFFER_READ_SIZE	equ 4096
 SHARED_VARIABLES		equ (SHARED_BLOCK_ADDR + $10)	; $FA2810
 APP_FREE_ADDR			equ (SHARED_BLOCK_ADDR + $300)	; $FA2B00
 
+SHARED_VAR_RELOC_ADDR		equ 10
 SHARED_VAR_DRIVE_NUMBER		equ 12
 SHARED_VAR_DRIVE_LETTER		equ 13
 SHARED_VAR_REENTRY_TRAP		equ 14
@@ -362,6 +371,41 @@ diagnostic_entry:
 	move.l	memtop.w, d3
 	send_sync CMD_GEMDRIVE_VERIFY_MEMTOP, 4
 
+	; TOS 4 may test the memory next, within the boot delay after a cold
+	; reset. It writes from _membot, rounded up to 128 KB, to the 128 KB
+	; block the screen starts in, and erased the zone when that is further
+	; down (TOS 2 and 3 stop at _memtop). With _membot above the zone it
+	; starts there. When the test is over, ended by a key or left out, and
+	; before the hard disks, TOS calls every "reset-resident" page it finds:
+	; one in the gap above this blob puts _membot back.
+	cmp.w	#MCH_FALCON, SHARED_VARIABLES+(SHARED_VARIABLE_HARDWARE_TYPE*4)
+	bne.s	.boot_on
+	move.l	SHARED_VARIABLES+(SHARED_VAR_RELOC_ADDR*4), d0
+	move.l	d0, a3
+	lea	GD_ZONE_SIZE(a3), a3		; the raised _membot
+	add.l	#GD_BLOB_SIZE+RESIDENT_SIZE-1, d0
+	and.w	#-RESIDENT_SIZE, d0
+	move.l	d0, a0
+	move.l	a0, a1
+	move.l	#RESIDENT_MAGIC, (a1)+
+	move.l	a0, (a1)+
+	lea	after_test(pc), a2
+	moveq	#(after_test_end-after_test)/2-1, d1
+.copy:
+	move.w	(a2)+, (a1)+
+	dbf	d1, .copy
+	move.l	membot.w, (a1)+
+	move.l	a3, (a1)+
+	clr.w	(a1)
+	move.l	a0, a2
+	move.w	#RESIDENT_SUM, d0
+	move.w	#RESIDENT_SIZE/2-1, d1
+.sum:
+	sub.w	(a2)+, d0
+	dbf	d1, .sum
+	move.w	d0, (a1)			; the page's words add up to RESIDENT_SUM
+	move.l	a3, membot.w
+.boot_on:
 	movem.l	(sp)+, d0-d7/a0-a3
 	rts
 
@@ -387,6 +431,19 @@ write_seq:
 ; gemdos_version — Sversion, read by install_entry.
 gemdos_version:
 	dc.w	0
+
+; after_test — copied into the reset-resident page (diagnostic_entry), which
+; TOS calls with its address in a0. The two longs after the copy are _membot
+; as it was and as it was raised.
+after_test:
+	clr.l	(a0)				; once: TOS looks again at the next reset
+	move.l	after_test_end+4(pc), d0
+	cmp.l	membot.w, d0
+	bne.s	.moved				; someone else's value by now
+	move.l	after_test_end(pc), membot.w
+.moved:
+	rts
+after_test_end:
 
 
 ; ====================================================================

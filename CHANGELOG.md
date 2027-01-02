@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.2.2 (unreleased): the Falcon
+
+DevOps now works on an Atari Falcon. Tested on a Falcon with TOS 4.04, 4 MB and
+a VGA monitor. The TT was tested in an emulator only.
+
+### Falcon and TT
+
+- **Commands arrive on a 68030.** It can lose the lowest bit of what is sent to
+  the cartridge, and then DevOps did not answer at all. Found and measured by
+  [@theimann](https://github.com/theimann) (#55).
+- **The setup menu is readable.** It came out four times across the screen, in
+  the wrong colours. After a change by Neil Rackett
+  ([@neilrackett](https://github.com/neilrackett)) for the app template.
+- **`[G]` survives a cold start on a Falcon.** Started soon after a reset, it
+  could end in bombs.
+- **A program started by another program no longer crashes a Falcon.**
+- **A Falcon can change its screen mode with DevOps running.** This leaves some
+  600 KB less for the largest program; `[R]` offers the other place, with more
+  memory and no mode changes. See "Where the 16 KB go on a Falcon" in the README.
+- **The desktop comes back whole after a program,** with its menu bar and, on a
+  Falcon, its screen mode.
+- **The RAM is reported right,** 14 MB on a Falcon included.
+- **Programs that ask for TT RAM are loaded there.**
+
+### Every machine
+
+- **`[X]` always restarts the ST on the way to the Booster.** The ST could miss
+  the reset and stay on a dead screen.
+- **SPACE and ESC bring the menu back** after a refused answer and from the
+  folder picker.
+- **No crash at start-up on TOS 1.00 to 1.04** after a program left a bad address
+  where later versions of TOS keep the cookie jar.
+
+### Good to know
+
+- A program's own debug text needs the new way of sending, `$FBFC00 + 2 * c`, on
+  a 68030 too: see "Debug traces" in the README.
+- Holding SELECT for 10 seconds resets the whole Multi-device, Wi-Fi settings
+  included, and not only DevOps. It always did; the README now says so.
+
 ## v1.2.1 (2026-12-31)
 
 Fixes for what users reported after v1.2.0.

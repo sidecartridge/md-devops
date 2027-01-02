@@ -84,6 +84,9 @@ XB_SETSCREEN		equ 5
 XB_SETPALETTE		equ 6
 XB_SETCOLOR		equ 7
 XB_SUPEXEC		equ 38
+XB_VSETMODE		equ 88		; a Falcon's TOS only
+FALCON_MODE		equ 3		; Setscreen: the mode is VsetMode's, in a word more
+MCH_FALCON		equ 3		; the high word of _MCH
 
 ; --- AES ---
 APPL_INIT		equ 10
@@ -107,7 +110,10 @@ MU_TIMER		equ $20
 AC_OPEN			equ 40
 
 POLL_MS			equ 100
-STRIP_MAX		equ 3200	; menu bar strip: up to 20 rows of 160 bytes
+STRIP_ROWS		equ 20		; no menu bar is higher
+STRIP_MAX		equ (STRIP_ROWS*160)	; menu bar strip that fits strip_buf
+MACHINE_ADDR		equ (SHARED_VARIABLES_ADDR+(SHARED_VARIABLE_HARDWARE_TYPE*4))	; _MCH, from the boot
+LINEA_ROW_BYTES		equ 2		; line A's VWRAP
 CWD_SHOWN		equ 23		; cwd characters that fit an alert line
 
 	include	"inc/sidecart_macros.s"
@@ -160,6 +166,7 @@ acc_start:
 	Pterm0
 .is_accessory:
 	lea	acc_stack_top, sp
+	bsr	strip_memory			; before any AES call, see there
 
 	aes	APPL_INIT, 0, 1, 0, 0
 	move.w	int_out, int_in			; ap_id
@@ -472,15 +479,14 @@ take_screen:
 	clr.l	addr_in
 	aes	GRAF_MOUSE, 1, 1, 1, 0
 
-	; The desktop's work area, to redraw afterwards. Its y is the
-	; height of the menu bar above it.
-	lea	int_in, a0
-	clr.w	(a0)+				; window 0: the desktop
-	move.w	#WF_WORKXYWH, (a0)
-	aes	WIND_GET, 2, 5, 0, 0
-	move.l	int_out+2, desk_xywh
-	move.l	int_out+6, desk_xywh+4
+	bsr	desk_area			; to redraw afterwards
 
+	cmp.w	#MCH_FALCON, MACHINE_ADDR
+	bne.s	.no_modes
+	moveq	#-1, d0
+	bsr	vsetmode
+	move.w	d0, saved_mode
+.no_modes:
 	move.w	#XB_PHYSBASE, -(sp)
 	trap	#14
 	addq.l	#2, sp
@@ -512,8 +518,13 @@ take_screen:
 	bsr	strip_bytes
 	move.l	d0, strip_len
 	beq.s	.cleared
+	cmp.l	strip_room, d0
+	bls.s	.strip_fits
+	clr.l	strip_len			; no memory for it: the bar is not kept
+	bra.s	.cleared
+.strip_fits:
+	move.l	strip_ptr, a1
 	move.l	saved_log, a0
-	lea	strip_buf, a1
 	lsr.w	#1, d0
 	subq.w	#1, d0
 .save_strip:
@@ -530,7 +541,39 @@ take_screen:
 ; and palette (Setscreen with a resolution also clears the screen), the
 ; text cursor off, the menu bar pixels, then a redraw of the desktop
 ; below it.
+; Getrez knows only a Falcon's ST modes, so a program that ends in another of
+; its own is told by VsetMode. TOS moves the screen with the mode: it is
+; given the old one the same way, and the screen is where TOS then has it.
+; Without room TOS refuses, as it did for the program, which then used memory
+; of its own: the desktop's screen is where it was and needs only its mode.
 give_screen_back:
+	cmp.w	#MCH_FALCON, MACHINE_ADDR
+	bne.s	.same_mode
+	moveq	#-1, d0
+	bsr	vsetmode
+	cmp.w	saved_mode, d0
+	beq.s	.same_mode
+	move.w	saved_mode, -(sp)
+	move.w	#FALCON_MODE, -(sp)
+	clr.l	-(sp)
+	clr.l	-(sp)
+	move.w	#XB_SETSCREEN, -(sp)
+	trap	#14
+	lea	14(sp), sp
+	moveq	#-1, d0
+	bsr	vsetmode
+	cmp.w	saved_mode, d0
+	beq.s	.mode_back
+	move.w	saved_mode, d0
+	bsr	vsetmode
+	bra.s	.same_mode
+.mode_back:
+	move.w	#XB_PHYSBASE, -(sp)
+	trap	#14
+	addq.l	#2, sp
+	move.l	d0, saved_phys
+	move.l	d0, saved_log
+.same_mode:
 	move.w	#XB_GETREZ, -(sp)
 	trap	#14
 	addq.l	#2, sp
@@ -558,7 +601,7 @@ give_screen_back:
 
 	move.l	strip_len, d0
 	beq.s	.gem
-	lea	strip_buf, a0
+	move.l	strip_ptr, a0
 	move.l	saved_log, a1
 	lsr.w	#1, d0
 	subq.w	#1, d0
@@ -584,25 +627,58 @@ give_screen_back:
 	aes	FORM_DIAL, 9, 1, 0, 0
 	rts
 
-; d0.l = size of the menu bar strip in screen memory, or 0 when the
-; resolution is not an ST one or the strip will not fit in strip_buf.
+; VsetMode(d0.w), d0.w = the mode there was. A Falcon only.
+vsetmode:
+	move.w	d0, -(sp)
+	move.w	#XB_VSETMODE, -(sp)
+	trap	#14
+	addq.l	#4, sp
+	rts
+
+; The desktop's work area. Its y is the height of the menu bar above it.
+desk_area:
+	lea	int_in, a0
+	clr.w	(a0)+				; window 0: the desktop
+	move.w	#WF_WORKXYWH, (a0)
+	aes	WIND_GET, 2, 5, 0, 0
+	move.l	int_out+2, desk_xywh
+	move.l	int_out+6, desk_xywh+4
+	rts
+
+; Where the menu bar's pixels are kept: strip_buf, or on a wide or colourful
+; screen of a Falcon or a TT memory of their own. It is taken when GEM starts
+; the accessory, which it does again when the desktop changes the mode, and
+; kept: later a loaded program may hold all there is. An accessory's memory
+; belongs to the program GEMDOS is running, and an AES call may let another
+; one in, so this comes before the first: STRIP_ROWS, not the bar's height,
+; which only the AES knows.
+strip_memory:
+	move.l	#strip_buf, strip_ptr
+	move.l	#STRIP_MAX, strip_room
+	dc.w	$a000				; a0: line A's variables
+	move.w	LINEA_ROW_BYTES(a0), d0
+	mulu.w	#STRIP_ROWS, d0
+	cmp.l	strip_room, d0
+	bls.s	.strip_ready
+	move.l	d0, strip_len
+	move.l	d0, -(sp)
+	move.w	#Malloc, -(sp)
+	trap	#1
+	addq.l	#6, sp
+	tst.l	d0
+	beq.s	.strip_ready
+	move.l	d0, strip_ptr
+	move.l	strip_len, strip_room
+.strip_ready:
+	rts
+
+; d0.l = size of the menu bar strip in screen memory. The bytes of a row come
+; from line A's variables: a Falcon's and a TT's modes have rows of up to 1536
+; bytes, an ST's 80 or 160. Trashes d1-d2/a0-a2.
 strip_bytes:
-	moveq	#0, d0
-	move.w	desk_xywh+2, d0			; rows above the desktop
-	move.w	saved_rez, d1
-	cmp.w	#2, d1
-	bhi.s	.none
-	beq.s	.mono
-	mulu.w	#160, d0			; low and medium: 160 bytes a row
-	bra.s	.fits
-.mono:
-	mulu.w	#80, d0
-.fits:
-	cmp.l	#STRIP_MAX, d0
-	bls.s	.done
-.none:
-	moveq	#0, d0
-.done:
+	dc.w	$a000				; a0: line A's variables
+	move.w	LINEA_ROW_BYTES(a0), d0
+	mulu.w	desk_xywh+2, d0			; rows above the desktop
 	rts
 
 ; The Desk menu entry's alert. GEM holds the accessory in form_alert
@@ -817,8 +893,11 @@ desk_xywh:	ds.w	4
 saved_phys:	ds.l	1
 saved_log:	ds.l	1
 saved_rez:	ds.w	1
+saved_mode:	ds.w	1
 saved_palette:	ds.w	16
 strip_len:	ds.l	1
+strip_ptr:	ds.l	1
+strip_room:	ds.l	1
 strip_buf:	ds.b	STRIP_MAX
 dec_buf:	ds.b	12
 

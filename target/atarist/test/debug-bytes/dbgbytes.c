@@ -67,6 +67,8 @@ static void send(char series) {
 
 static int is_mega_ste(void) {
   unsigned long *jar = *(unsigned long **)0x5A0;
+  /* TOS before 1.06 has no cookie jar; its pointer can hold anything. */
+  if (*(unsigned short *)(*(unsigned long *)0x4F2 + 2) < 0x0106) return 0;
   for (; jar != 0 && jar[0] != 0; jar += 2) {
     if (jar[0] == 0x5F4D4348UL) return jar[1] == MCH_MEGASTE; /* '_MCH' */
   }

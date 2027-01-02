@@ -559,7 +559,12 @@ gemdrive_handshake:
 	; speed is kept), and send the _MCH cookie with HELLO: the modules
 	; check it before they touch the register, which is not there on
 	; other machines.
+	; Only TOS 1.06 and later have a cookie jar: the ones before keep what
+	; a program left in its pointer through a reset, and following it crashed.
 	moveq	#0, d6
+	move.l	_sysbase.w, a0
+	cmp.w	#TOS_WITH_COOKIES, 2(a0)
+	blo.s	.hs_machine
 	move.l	_p_cookies.w, d0
 	beq.s	.hs_machine
 	move.l	d0, a0

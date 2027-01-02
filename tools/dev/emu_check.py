@@ -24,8 +24,17 @@ reachable from this computer and checks, in order:
              check-in, and no banks on a Falcon and a TT
   run PROG   (with --run) sidecart.py runner run PROG ends with exit 0
              (PROG@N: with exit N)
+  menu bar   (with --mode g and --run) the top of the desktop is as it was
+             before the programs (bar-before.png, bar-after.png), the screen is
+             at the same address, and with
+             --desktop it started in the mode asked for
+  memory test (with --memory-test, on a machine whose TOS has one) TOS tests
+             the memory after the cartridge has started: all the blocks it
+             should (fewer with "key"), and none of DevOps's 16 KB; with
+             "floppy", after the boot sector of a disk in A: has called GEMDOS
   reset      (with --reset warm|cold) the ST is reset and boots into the
-             firmware again
+             firmware again; with --mode g and --run, the first program runs
+             again from the desktop
 
 It saves a screenshot of the ST's screen at the end of each machine's run
 (screen.png) and what programs sent on the debug channel ($FBFC00 + 2 * byte)
@@ -39,12 +48,14 @@ Usage:
   tools/dev/emu_check.py                          ST, STE and Mega STE
   tools/dev/emu_check.py --machine ste --run target/atarist/test/hello-debug/dist/HELLODBG.TOS
   tools/dev/emu_check.py --mode g --reset warm    [G], then a warm reset
+  tools/dev/emu_check.py --machine falcon --mode g --memory-test
   tools/dev/emu_check.py --no-build --keep 30     keep each run up 30 s more
 """
 import argparse
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -86,6 +97,31 @@ EXTRA_MACHINES = {
     "tt": ("tt", "emu/tos/tos306uk.img"),
     "ttram": ("tt", "emu/tos/tos306uk.img"),
 }
+# TOS 2, 3 and 4 test the memory once the cartridge has started, unless the boot
+# delay is over: where the TOS image here looks at the clock for it, where the
+# test starts, and where it writes the 128 KB block at d1. It tests from _membot
+# rounded up to _memtop (TOS 4: the screen) rounded down.
+MEMORY_TEST = {"tos206uk": (0xE0097A, 0xE05B7E, 0xE05F04),
+               "tos306uk": (0xE009A2, 0xE05F70, 0xE062E6),
+               "tos404": (0xE0098E, 0xE0795C, 0xE07CCC)}
+ZONE = 16 * 1024  # what DevOps takes, from _memtop up
+BLOCK = 128 * 1024
+# After its test TOS 3.06 gives the drives the rest of 80 s, many minutes here: the
+# clock is put at their end, as TOS does itself when it stops waiting.
+DRIVES_WAIT = {"tos306uk": 0xE009C8}
+
+
+def boot_floppy():
+    """A 720 KB disk whose boot sector prints a line with GEMDOS and goes back."""
+    code = bytes.fromhex("487A000E" "3F3C0009" "4E41" "5C8F" "7000" "4E75")
+    sector = (b"\x60\x1c" + bytes(9)
+              + struct.pack("<HBHBHHBHHHH", 512, 2, 1, 2, 112, 1440, 0xF9, 3, 9, 2, 0)
+              + code + b"Boot sector\r\n\0")
+    sector = sector.ljust(510, b"\0")
+    total = sum(struct.unpack(">255H", sector))
+    return (sector + struct.pack(">H", (0x1234 - total) & 0xFFFF)).ljust(1440 * 512, b"\0")
+
+
 VMODE = {"falconmed": 0x0089}  # the start-up mode in the Falcon's NVRAM
 MEMSIZE = {"st512": "0", "st2m": "2", "falcon": "4", "falconmed": "4", "falcon14": "14"}  # Hatari's --memsize in MB; 0: 512 KB
 # What system/machine should then say.
@@ -97,7 +133,9 @@ EXPECTED_MACHINE = {"st": "st", "ste": "ste", "megaste": "megaste",
                     "st100": "st", "st102": "st", "st512": "st", "st2m": "st",
                     "falcon": "falcon", "falcon14": "falcon",
                     "falconmed": "falcon", "tt": "tt", "ttram": "tt"}
-TTRAM = {"ttram": ["--addr24", "off", "--ttram", "16"]}  # Hatari's, in MB
+# Hatari's, in MB. A TT has 32-bit addresses; Hatari's default is 24.
+TTRAM = {"tt": ["--addr24", "off", "--ttram", "0"],
+         "ttram": ["--addr24", "off", "--ttram", "16"]}
 
 
 def tos_header(image: Path) -> dict:
@@ -123,10 +161,9 @@ def nvram(mode: int) -> bytes:
     return bytes(data)
 
 
-def menu_ink(png: Path) -> tuple:
-    """Of a screenshot without Hatari's status bar: how far down the lowest row
-    with black and white in it is, and how many of the black runs in such rows
-    are an odd number of pixels long, both from 0 to 1."""
+def png_rows(png: Path) -> list:
+    """The rows of a screenshot without Hatari's status bar, each a list of
+    pixels of three bytes."""
     data, pos, idat, plte = png.read_bytes(), 8, b"", b""
     while pos < len(data):
         size, kind = struct.unpack_from(">I4s", data, pos)
@@ -141,11 +178,9 @@ def menu_ink(png: Path) -> tuple:
     if depth != 8 or colour not in (2, 3, 6):
         raise ValueError(f"PNG depth {depth}, colour type {colour}")
     bpp = {2: 3, 3: 1, 6: 4}[colour]
-    raw, stride, lowest = zlib.decompress(idat), width * bpp, 0
-    runs = odd = 0
-    bottom = height - 40  # the status bar
+    raw, stride, rows = zlib.decompress(idat), width * bpp, []
     prev = bytearray(stride)
-    for y in range(bottom):
+    for y in range(height - 40):  # the status bar
         at = y * (stride + 1)
         how, row = raw[at], bytearray(raw[at + 1:at + 1 + stride])
         for i in range(stride if how else 0):
@@ -159,6 +194,16 @@ def menu_ink(png: Path) -> tuple:
         line = [bytes(row[i:i + bpp][:3]) for i in range(0, stride, bpp)]
         if colour == 3:
             line = [plte[3 * p[0]:3 * p[0] + 3] for p in line]
+        rows.append(line)
+    return rows
+
+
+def menu_ink(png: Path) -> tuple:
+    """Of a screenshot: how far down the lowest row with black and white in it
+    is, and how many of the black runs in such rows are an odd number of pixels
+    long, both from 0 to 1."""
+    rows, lowest, runs, odd = png_rows(png), 0, 0, 0
+    for y, line in enumerate(rows):
         pixels = set(line)
         if b"\0\0\0" in pixels and any(min(p) > 200 for p in pixels):
             lowest = y
@@ -166,7 +211,7 @@ def menu_ink(png: Path) -> tuple:
                        in itertools.groupby(line, lambda p: p == b"\0\0\0") if black]
             runs += len(lengths)
             odd += sum(n % 2 for n in lengths)
-    return lowest / bottom, odd / max(runs, 1)
+    return lowest / len(rows), odd / max(runs, 1)
 
 
 # ST keyboard scancodes of the letters, for keys on the setup menu.
@@ -210,8 +255,10 @@ class Run:
         if extra:
             cmd += ["--"] + list(extra)
         # Its own process group: Hatari ignores SIGTERM, and killing mdfw
-        # alone would leave it running and holding its port.
-        return subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+        # alone would leave it running and holding its port. No stdin: its
+        # debugger would wait there after a breakpoint.
+        return subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
     def stop(self, proc, wait=15):
@@ -298,10 +345,14 @@ class Run:
                 self.flash.read_bytes(), {"BOOT_MODE": "G"}))
         for prog, _ in self.programs():
             shutil.copy(prog, self.sd / "devops" / Path(prog).name)
+        if self.args.exec:
+            shutil.copy(self.args.exec, self.sd / "devops" / Path(self.args.exec).name)
         for prog in self.args.auto or []:
             (self.sd / "devops" / "AUTO").mkdir(exist_ok=True)
             # TOS runs only *.PRG from the AUTO folder.
             shutil.copy(prog, self.sd / "devops" / "AUTO" / (Path(prog).stem + ".PRG"))
+        if self.args.desktop:
+            self.start_desktop_in(self.args.desktop)
         if "n" in (self.args.menu_keys or ""):
             # An accessory from an earlier boot, for [N] to remove.
             shutil.copy(ROOT / "target/atarist/dist/DEVOPS.ACC", self.sd / "devops")
@@ -313,6 +364,7 @@ class Run:
              "--confirm-quit", "false"]
             + (["--memsize", MEMSIZE[self.machine]] if self.machine in MEMSIZE else [])
             + TTRAM.get(self.machine, [])
+            + self.memory_test_options()
             # More Hatari options for a hunt, e.g. "--trace gemdos,cpu_exception".
             + os.environ.get("EMU_CHECK_HATARI_ARGS", "").split(),
             timeout=self.args.timeout)
@@ -369,6 +421,9 @@ class Run:
                     # [N] turned the GEMDRIVE Runner off: its accessory is
                     # removed from the card and never starts.
                     time.sleep(10)
+                    if self.args.memory_test:
+                        self.record("desktop", self.wait_log("DESKTOP.INF", 300))
+                        self.check_memory_test()
                     gone = not (self.sd / "devops" / "DEVOPS.ACC").exists()
                     quiet = "accessory HELLO" not in self.log.read_text(errors="replace")
                     self.record("runner off", gone and quiet,
@@ -380,8 +435,17 @@ class Run:
                     name = Path(prog).stem.upper() + ".PRG"
                     self.record(f"auto {name}", self.wait_log(
                         f"/devops/AUTO/{name}' (mode=0)", 60))
-                if self.record("accessory", self.wait_log(
-                        "Runner: accessory HELLO", 120)):
+                if self.args.memory_test == "key":
+                    # Any key ends the test.
+                    end = time.time() + 60
+                    while time.time() < end and not self.memory_blocks():
+                        time.sleep(0.02)
+                    self.hatari("hatari-event keypress 0x39")  # space
+                up = self.wait_log("Runner: accessory HELLO",
+                                   300 if self.args.memory_test else 120)
+                if self.args.memory_test:
+                    self.check_memory_test()
+                if self.record("accessory", up):
                     self.check_memory()
                     self.run_programs()
             return self.reset()
@@ -442,6 +506,62 @@ class Run:
                 problems.append(f"{' '.join(words)}: {said[-1] if got else out}")
         self.record("memory", not problems, "; ".join(problems) or said[0])
 
+    def memory_test_options(self):
+        """Hatari skips the test by itself (--fast-boot). On a slow computer the
+        boot delay may be over too, so the clock is put back."""
+        if not self.args.memory_test:
+            return []
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        clock, begin, block = MEMORY_TEST[Path(tos).stem]
+        (self.work / "clock.ini").write_text("w $4ba 0 0 0 0\n")
+        (self.work / "begin.ini").write_text("echo MEMORY-TEST-STARTS\\n\n")
+        (self.work / "block.ini").write_text("e d1\n")
+        start = self.work / "memtest.ini"
+        start.write_text(f"b pc = ${clock:x} :once :quiet :file {self.work}/clock.ini\n"
+                         f"b pc = ${begin:x} :once :quiet :file {self.work}/begin.ini\n"
+                         f"b pc = ${block:x} :trace :quiet :file {self.work}/block.ini\n")
+        if wait := DRIVES_WAIT.get(Path(tos).stem):
+            (self.work / "waited.ini").write_text("w $4ba 0 0 $3e $80\n")
+            with start.open("a") as more:
+                more.write(f"b pc = ${wait:x} :once :quiet :file {self.work}/waited.ini\n")
+        options = ["--fast-boot", "off", "--parse", str(start)]
+        if self.args.memory_test == "floppy":
+            (self.work / "boot.st").write_bytes(boot_floppy())
+            (self.work / "floppy.ini").write_text("echo BOOT-SECTOR-RUNS\\n\n")
+            with start.open("a") as more:  # TOS loads it at _dskbufp
+                more.write(f"b pc = ($4c6).l :once :quiet :file {self.work}/floppy.ini\n")
+            options += ["--disk-a", str(self.work / "boot.st")]
+        return options
+
+    def memory_blocks(self):
+        return [int(n) for n in re.findall(r"^= .*?#(\d+) \(dec\)",
+                                           self.log.read_text(errors="replace"), re.M)]
+
+    def check_memory_test(self):
+        """The blocks the test wrote, against those it should and DevOps's zone."""
+        log = self.log.read_text(errors="replace")
+        found = re.search(r"path read 0x([0-9A-F]+) from", log)
+        zone = int(found.group(1), 16) if found else 0
+        blocks = [b for b in self.memory_blocks() if b < 1 << 24]  # not TT RAM
+        hit = [b for b in blocks if b < zone + ZONE and b + BLOCK > zone]
+        first, end = BLOCK, zone
+        if self.machine.startswith("falcon"):  # [G] raises _membot there
+            first = -(-(zone + ZONE) // BLOCK) * BLOCK
+            end = int(re.search(r"screen_base=0x([0-9A-F]+)", log).group(1), 16)
+        whole = list(range(first, end // BLOCK * BLOCK, BLOCK))
+        if self.args.memory_test == "key":
+            ran = 0 < len(blocks) < len(whole) and blocks == whole[:len(blocks)]
+        else:
+            ran = blocks == whole
+        if self.args.memory_test == "floppy":
+            self.record("boot sector", 0 < log.find("BOOT-SECTOR-RUNS")
+                        < log.find("MEMORY-TEST-STARTS"))
+        self.record("memory test", bool(found) and "MEMORY-TEST-STARTS" in log
+                    and ran and not hit,
+                    f"{len(blocks)} of {len(whole)} blocks" + (f", ${min(blocks):X} to "
+                    f"${max(blocks) + BLOCK - 1:X}" if blocks else "")
+                    + f", DevOps at ${zone:X}" + (": written" if hit else ""))
+
     def check_menu(self):
         """The ST has checked in: the menu follows the start-up message. Looked
         for until a mode starts, whose screen may be full too."""
@@ -461,13 +581,94 @@ class Run:
         self.record("menu", depth > 0.6 and odd < 0.1, f"down to {depth:.0%} of the screen"
                     + (f", {odd:.0%} of it in narrow pixels" if odd >= 0.1 else ""))
 
+    def start_desktop_in(self, mode):
+        """TOS's own desktop settings on the card with another screen mode, the
+        last two bytes of the #E line, as Save Desktop writes it."""
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        rom = (ROOT / tos).read_bytes()
+        at = rom.index(b"#a000000")
+        line = f"18 03 00 06 {mode >> 8:02X} {mode & 0xFF:02X}"
+        inf, found = re.subn(rb"#E( [0-9A-F]{2})+", b"#E " + line.encode(),
+                     rom[at:rom.index(b"\0", at)], count=1)
+        if not found:
+            raise ValueError("no #E line in TOS's desktop settings")
+        (self.sd / "devops" / "NEWDESK.INF").write_bytes(inf)
+
+    def registers(self, *names):
+        """Words of the video hardware, by the last four digits of their address."""
+        before = len(self.log.read_text(errors="replace"))
+        for name in names:
+            self.hatari(f"hatari-debug m w $ff{name} 1")
+            time.sleep(1)
+        log = self.log.read_text(errors="replace")[before:]
+        return [int(v, 16) for name in names
+                for v in re.findall(rf"FF{name}: ([0-9a-f]{{4}})", log, re.I)[-1:]]
+
+    def check_desktop(self, mode):
+        """The desktop is in the mode asked for: the words of a row and whether
+        the lines are doubled, as the VIDEL has them in $FF8210 and $FF82C2
+        (bit 1, interlace; on a VGA monitor bit 0, each line twice)."""
+        across = (640 if mode & 8 else 320) * (1.2 if mode & 0x40 else 1)
+        want = [int(across * (1 << (mode & 7)) / 16), bool(mode & 0x100)]
+        got = self.registers("8210", "82C2")
+        ok = len(got) == 2 and [got[0], bool(got[1] & (1 if mode & 0x10 else 2))] == want
+        self.record("desktop mode", ok, f"$FF8210, $FF82C2: {' '.join(f'{v:04x}' for v in got)}; "
+                    f"asked for {mode:X}")
+
+    def desktop_shot(self, name):
+        """A screenshot once two in a row are the same: the desktop draws itself
+        after the accessory has started, later on a busy computer."""
+        last = None
+        for _ in range(15):
+            time.sleep(1.5)
+            self.hatari("hatari-shortcut screenshot")
+            time.sleep(1.5)
+            shots = sorted(self.work.glob("grab*.png"))
+            if not shots:
+                continue
+            shot = shots[-1].rename(self.work / name)
+            if shot.read_bytes() == last:
+                return shot
+            last = shot.read_bytes()
+        return None
+
+    def check_menu_bar(self, before, address):
+        """The accessory puts back the desktop's menu bar, which a program's
+        text was written over: the top of the screen is as it was, and the
+        screen is where it was, not in memory the program has given back."""
+        after = self.desktop_shot("bar-after.png")
+        if not before or not after:
+            return self.record("menu bar", False, "no screenshot")
+        old, new = png_rows(before), png_rows(after)
+        rows = [y for y in range(len(old) // 4) if old[y] != new[y]]
+        self.record("menu bar", len(old) == len(new) and not rows,
+                    f"rows {rows[0]} to {rows[-1]} differ" if rows else "")
+        now = self.registers("8200", "8202")
+        self.record("screen address", len(now) == 2 and now == address, " ".join(
+            f"${v[0] & 255:02X}{v[1] & 255:02X}00" if len(v) == 2 else "unknown"
+            for v in (address, now)))
+
+    def odd_cookie_jar(self):
+        """A TOS before 1.06 has no cookie jar and keeps the pointer through a
+        reset: an odd one a program left crashed the next boot."""
+        _, tos = {**MACHINES, **EXTRA_MACHINES}[self.machine]
+        if (ROOT / tos).read_bytes()[2:4] < b"\x01\x06":
+            self.hatari("hatari-debug w $5a0 0 1 $23 $45")
+            time.sleep(0.5)
+
     def reset(self):
         if not self.args.reset:
             return
         boots = self.log.read_text(errors="replace").count("GEMDRIVE HELLO")
+        self.odd_cookie_jar()
         self.hatari(f"hatari-shortcut {self.args.reset}reset")
-        self.record(f"{self.args.reset} reset",
-                    self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
+        if (self.record(f"{self.args.reset} reset",
+                        self.wait_log("GEMDRIVE HELLO", 120, count=boots + 1))
+                and self.args.mode == "g" and self.programs()):
+            # [G] starts again by itself.
+            if self.record("accessory again", self.wait_log(
+                    "Runner: accessory HELLO", 300, count=2)):
+                self.run_programs(self.programs()[:1], len(self.programs()) + 1)
 
     def check_upload(self):
         """The main loop has to let a client send more after each window: an
@@ -486,11 +687,18 @@ class Run:
         copy.unlink(missing_ok=True)
         self.record("upload", ok, f"{len(data)} bytes, {detail}")
 
-    def run_programs(self):
+    def run_programs(self, programs=None, first=1):
+        self.odd_cookie_jar()
+        bar = None
+        if self.args.mode == "g" and self.programs():
+            bar = self.desktop_shot("bar-before.png")
+            address = self.registers("8200", "8202")
+            if self.args.desktop:
+                self.check_desktop(self.args.desktop)
         reader = self.debug_stream()
         time.sleep(1)  # the stream shows only what comes after it opens
         try:
-            for count, (prog, code) in enumerate(self.programs(), start=1):
+            for count, (prog, code) in enumerate(programs or self.programs(), start=first):
                 name = Path(prog).name
                 rc, out = self.cli("runner", "run", name)
                 stop, during = self.start_during()
@@ -519,6 +727,22 @@ class Run:
             time.sleep(1)
             reader.terminate()
             reader.wait()
+        if self.args.mode == "g" and self.programs() and self.passed:
+            if self.args.exec:
+                self.load_and_exec(Path(self.args.exec).name)
+            self.check_menu_bar(bar, address)
+
+    def load_and_exec(self, name):
+        """In steps: the loaded program holds nearly all the free memory when
+        the accessory keeps the menu bar."""
+        for step, done in ((("load", name), "LOAD done"), (("exec",), "EXEC done"),
+                           (("unload",), "UNLOAD done")):
+            before = self.log.read_text(errors="replace").count(done)
+            rc, out = self.cli("runner", *step)
+            ok = rc == 0 and self.wait_log(done, self.args.run_timeout, before + 1)
+            self.record(" ".join(step), ok, "" if ok else out)
+            if not ok:
+                break
 
     def start_during(self):
         """--during: that sidecart command, over and over, while a program
@@ -579,14 +803,33 @@ def main():
     ap.add_argument("--menu-keys", metavar="LETTERS",
                     help="with --mode g, keys to press on the menu before [G] "
                     "(n: the GEMDRIVE Runner off; r2.: [R], 2 and Return)")
+    ap.add_argument("--desktop", type=lambda s: int(s, 16), metavar="MODE",
+                    help="with --mode g and --run on a Falcon: the desktop starts in this "
+                    "VsetMode mode, in hexadecimal (2A: 640 x 200, 16 colours; 6C: 768 wide, "
+                    "true colour)")
+    ap.add_argument("--exec", metavar="PROG",
+                    help="with --mode g and --run: after them, runner load, exec and unload "
+                    "this program")
     ap.add_argument("--reset", choices=["warm", "cold"],
                     help="reset the ST at the end and check it boots again")
+    ap.add_argument("--memory-test", nargs="?", const="full", choices=["full", "key", "floppy"],
+                    help="with --mode g: let TOS test the memory (TOS 2, 3 and 4), to its "
+                    "end, until a key, or after a boot sector that calls GEMDOS")
     ap.add_argument("--no-build", action="store_true", help="skip mdfw build")
     ap.add_argument("--keep", type=int, default=0, metavar="SECONDS",
                     help="keep each run up this long after its checks")
     ap.add_argument("--timeout", type=int, default=600,
                     help="stop each Hatari after this long (seconds)")
     args = ap.parse_args()
+    if (args.desktop or args.exec) and not (args.mode == "g" and args.run):
+        ap.error("--desktop and --exec need --mode g and --run")
+    if args.desktop and not args.machine.startswith("falcon"):
+        ap.error("--desktop is for a Falcon")
+    if args.memory_test:
+        known = [m for m, (_, tos) in {**MACHINES, **EXTRA_MACHINES}.items()
+                 if Path(tos).stem in MEMORY_TEST]
+        if args.mode != "g" or args.machine not in known:
+            ap.error("--memory-test goes with --mode g and --machine " + "/".join(known))
 
     if not args.no_build:
         build = subprocess.run(MDFW + ["build"], cwd=ROOT)
@@ -598,6 +841,8 @@ def main():
     threads = [threading.Thread(target=r.run) for r in runs]
     for t in threads:
         t.start()
+        if os.environ.get("EMU_CHECK_ONE_BY_ONE"):
+            t.join()
     for t in threads:
         t.join()
 

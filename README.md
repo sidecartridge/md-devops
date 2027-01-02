@@ -126,7 +126,7 @@ ST's keyboard:
 | --- | --- |
 | Held while the ST is switched on | **Booster.** The Pico goes straight to the Booster app instead of starting DevOps, the same as `[X]` in the setup menu, and works even when DevOps cannot reach its menu. |
 | Short tap (< 10 s) | **Soft reset** of the Pico. The cartridge boots back into the setup menu. The ST's TOS state is unaffected, but on the next ST cold reset the firmware re-handshakes from scratch. |
-| Long press (≥ 10 s, hold steady) | **Factory reset.** The Pico erases its flash-stored aconfig (drive letter, reloc address, hook vector, etc.) and reboots. Use this if a setting got the device into a state where the menu won't come up — power-cycle the ST afterwards so it sees the cleared cartridge. |
+| Long press (≥ 10 s, hold steady) | **Factory reset of the whole Multi-device**, not only of DevOps. The Pico restarts in the Booster, which erases its own settings (Wi-Fi included) and every app's, and begins its first-time setup. Use this if a setting got the device into a state where the menu won't come up — power-cycle the ST afterwards so it sees the cleared cartridge. |
 
 The button is the canonical recovery path for any banner the
 firmware shows on the ST screen (e.g. the `Reloc/stack
@@ -288,10 +288,11 @@ there `[R]` asks which place to use:
 
 | `[R]` | Place | Screen modes | Largest block for a program (4 MB) |
 | --- | --- | --- | --- |
-| `1` (default) | Below the largest screen, 768 × 480 in true colour | All | About 3,200 KB; the memory above the 16 KB is a second block |
-| `2` | Right under the screen, as on an ST | TOS refuses to change the mode; a program with its own screen memory still can | About 3,800 KB |
+| `1` (default) | Below the largest screen, 768 × 480 in true colour | All | About 3,130 KB; the memory above the 16 KB is a second block |
+| `2` | Right under the screen, as on an ST | TOS refuses to change the mode; a program with its own screen memory still can | About 3,710 KB |
 
-Or type an address. The other machines have one place, under the screen.
+Without DevOps the largest block is about 3,860 KB. Or type an address. The other machines have one
+place, under the screen.
 
 ### Stability banners
 
@@ -312,7 +313,8 @@ the SELECT button or a power-cycle.
   ```
   Recovery: hit SELECT (Pico reboots into the menu),
   bump `[R]` to a higher address, reboot. If you can't reach
-  the menu — long-press SELECT for ≥ 10 s to factory-reset.
+  the menu — long-press SELECT for ≥ 10 s to factory-reset
+  (this clears the Wi-Fi settings too).
 
 - **`Phystop : 0xXXXXXX (!)`** in the setup menu's GEMDRIVE
   block — fired when TOS' `_phystop` (`$42E`) disagrees with
@@ -1391,18 +1393,20 @@ DevOps is written by Diego Parrilla ([SidecarTridge](https://sidecartridge.com))
   Runner and its desk accessory `DEVOPS.ACC`, the rom4 area, the boot countdown
   that remembers your choice, SELECT at power-on to the Booster, the Mega STE's
   cache handling, the AUTO folder from GEMDRIVE, `QUESTION.TOS` and `ROM4CHK.TOS`,
-  and many GEMDRIVE fixes (v1.2.0, #20). He also wrote
+  and many GEMDRIVE fixes (v1.2.0, #20), and the setup menu that a Falcon and a
+  TT can show (v1.2.2, from his change for the app template). He also wrote
   [EmuMD](https://github.com/neilrackett/emumd) and its
   [Hatari fork](https://github.com/neilrackett/hatari), on which DevOps's
   emulator checks and unit tests run.
 - **theimann** ([@theimann](https://github.com/theimann)): found and diagnosed
   GEMDRIVE's `Fseek` (#19), odd-sized read (#21) and long read (#22) bugs, found
-  and measured the debug bytes changed by a Mega STE's cache (#55), and reported
-  the 4 MB limit on uploads (#56).
+  and measured the bytes changed on the way to the cartridge by a Mega STE's
+  cache and by a Falcon's 68030 (#55), and reported the 4 MB limit on uploads
+  (#56).
 - **darrenbirks** ([@darrenbirks](https://github.com/darrenbirks)): reported the
   wrong amount of memory on an ST with 512 KB (#57).
-- **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed them on an STE
-  with TOS 1.62.
+- **p0b-UK** ([@p0b-UK](https://github.com/p0b-UK)): confirmed theimann's three
+  GEMDRIVE bugs on an STE with TOS 1.62.
 
 DevOps is built on:
 

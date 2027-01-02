@@ -21,7 +21,7 @@ The exit code is the number of tests that failed or did not build.
 | `test_api.c` | The HTTP API, a whole request at a time, against `docs/api.md`: status codes, error codes and headers of the file, folder, rom4 and status endpoints, uploads in pieces and cut short, ranges, answers larger than the send buffer, no card, the debug-log stream and its keepalive, idle connections |
 | `test_http.c` | How a request is read: percent-encoding, query strings, JSON bodies, and the rules that keep a path inside the GEMDRIVE folder and its names 8.3 |
 | `test_chandler.c` | Commands from the ST: frames, the checksum, one command at a time, and a command sent again answered without running twice |
-| `test_emul.c` | The menu's check of a typed address; the Runner's memory snapshot and busy state |
+| `test_emul.c` | The menu's check of a typed address; the Runner's memory snapshot and busy state; the reset of the ST on the way out to the Booster |
 | `test_runner.c` | The Runner's memory report: the bank sizes of a 512 KB and a 2 MB ST |
 | `test_settings.c` | Settings: defaults, what is saved and read back, a stored key with no terminator, and the refusals that keep a save from erasing flash that is not its own |
 | `test_aconfig.c` | Finding the app's settings sector, and not following one outside the settings area |

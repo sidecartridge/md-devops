@@ -1,4 +1,4 @@
-# — NOFLAG.TOS test program build.
+# — NOFLAG.TOS and CACHEON.TOS test programs build.
 #
 # Driven by the local build.sh, which wraps this Makefile inside
 # stcmd's docker so the m68k C toolchain (m68k-atari-mint-gcc +
@@ -21,21 +21,25 @@ LINKFLAGS = -s -L$(LIBCMINI) -lcmini -lgcc
 
 # 8.3 short name — Atari ST / GEMDOS rejects long filenames.
 BIN = NOFLAG.TOS
+BIN_ON = CACHEON.TOS
 SRC = noflag.c
 DIST_DIR = ./dist
 
 .PHONY: all release clean
 
-all: clean $(DIST_DIR)/$(BIN)
+all: clean $(DIST_DIR)/$(BIN) $(DIST_DIR)/$(BIN_ON)
 
 release: all
 
-$(DIST_DIR)/$(BIN):
+# The same source, with the data cache left on.
+$(DIST_DIR)/$(BIN_ON): CFLAGS += -DCACHE_ON
+
+$(DIST_DIR)/%.TOS:
 	mkdir -p $(DIST_DIR)
-	$(CC) $(CFLAGS) $(SRC) -o $(DIST_DIR)/$(BIN) $(LINKFLAGS)
+	$(CC) $(CFLAGS) $(SRC) -o $@ $(LINKFLAGS)
 	# Padded to an even length, as the other test programs.
-	[ $$(( $$(wc -c < $(DIST_DIR)/$(BIN)) % 2 )) -eq 0 ] || printf '\000' >> $(DIST_DIR)/$(BIN)
-	@echo "$(BIN) size: `wc -c < $(DIST_DIR)/$(BIN)` bytes"
+	[ $$(( $$(wc -c < $@) % 2 )) -eq 0 ] || printf '\000' >> $@
+	@echo "$(@F) size: `wc -c < $@` bytes"
 
 clean:
 	rm -rf $(DIST_DIR)

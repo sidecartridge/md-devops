@@ -256,6 +256,12 @@ static int make_big(const char *name, long far, long dense, long syms,
 
 static long run(const char *name) { return Pexec(0, name, "\0", 0); }
 
+/* _memtop - _membot, or 0 when _membot is below the end of TOS's own RAM. */
+static long membot(void) {
+  long low = *(long *)0x432;
+  return low < *(long *)0x4FA ? 0 : *(long *)0x436 - low;
+}
+
 int main(void) {
   static const unsigned char nofix[4] = {0, 0, 0, 0};
   /* First fixup at offset 2: the long there is $00423F3C, the operand of the
@@ -348,6 +354,10 @@ int main(void) {
   }
   r = (long)Malloc(-1);
   check("mem-kept", r == freeBefore, "largest free block now", r);
+  /* On a Falcon, [G] raises _membot for TOS's memory test and has to put it
+   * back, between TOS's own RAM and _memtop. */
+  r = Supexec(membot);
+  check("membot", r > 0, "_memtop is above it by", r);
 
   Fdelete("LT1.PRG");
   Fdelete("LT2.PRG");
